@@ -7,31 +7,132 @@
 #include "backend.h"
 #include "mpvvideoitem.h"
 #include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLFramebufferObjectFormat>
 #include <QOpenGLFunctions>
 #include <QQuickWindow>
 #include <mpv/render_gl.h>
+class MpvRenderer : public QQuickFramebufferObject::Renderer {
+public:
+  explicit MpvRenderer(const MpvVideoItem *item) : m_item(item) {}
 
-MpvVideoItem::MpvVideoItem(QQuickItem *parent) : QQuickItem(parent) {
-  setFlag(ItemHasContents, true);
+  ~MpvRenderer() override {
+    if (m_mpv_render) {
+      mpv_render_context_free(m_mpv_render);
+    }
+  }
 
-  connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *win) {
-    if (!win)
+  void synchronize(QQuickFramebufferObject *item) override {
+    m_item = static_cast<const MpvVideoItem *>(item);
+    mpv_handle *handle = m_item->mpvHandle();
+
+    // Initialize the MPV OpenGL context if the handle is valid and not yet
+    // created
+    if (handle && !m_mpv_render) {
+      initMpv(handle);
+    }
+  }
+
+  void render() override {
+    if (!m_mpv_render)
       return;
 
-    connect(win, &QQuickWindow::beforeRendering, this,
-            &MpvVideoItem::initMpvRender, Qt::DirectConnection);
+    QOpenGLFramebufferObject *fbo = framebufferObject();
+    if (!fbo)
+      return;
 
-    // FIX 1: Use beforeRenderPassRecording so the video is drawn AFTER Qt
-    // clears the background.
-    connect(win, &QQuickWindow::beforeRenderPassRecording, this,
-            &MpvVideoItem::paintItem, Qt::DirectConnection);
-  });
-}
+    QOpenGLContext *ctx = QOpenGLContext::currentContext();
+    if (!ctx)
+      return;
 
-MpvVideoItem::~MpvVideoItem() {
-  if (m_mpv_render) {
-    mpv_render_context_free(m_mpv_render);
+    auto *f = ctx->functions();
+
+    int w = fbo->size().width();
+    int h = fbo->size().height();
+
+    // Since we render into a dedicated FBO, internal coordinate math is
+    // trivial: FBO ID is fbo->handle(), origin is (0, 0), size matches FBO
+    // texture size.
+    mpv_opengl_fbo mpvFbo = {.fbo = static_cast<int>(fbo->handle()),
+                             .w = w,
+                             .h = h,
+                             .internal_format = GL_RGBA8};
+
+    int flip_y = 0; // FBO textures are already flipped properly by
+                    // QQuickFramebufferObject
+    mpv_render_param params[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &mpvFbo},
+                                 {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
+                                 {MPV_RENDER_PARAM_INVALID, nullptr}};
+
+    // Clean baseline state for libmpv drawing inside the isolated FBO
+    f->glDisable(GL_BLEND);
+    f->glDisable(GL_SCISSOR_TEST);
+    f->glDisable(GL_DEPTH_TEST);
+    f->glDisable(GL_STENCIL_TEST);
+    f->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    f->glViewport(0, 0, w, h);
+
+    mpv_render_context_render(m_mpv_render, params);
   }
+
+  QOpenGLFramebufferObject *
+  createFramebufferObject(const QSize &size) override {
+    QOpenGLFramebufferObjectFormat format;
+    format.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+    format.setInternalTextureFormat(GL_RGBA8);
+    return new QOpenGLFramebufferObject(size, format);
+  }
+
+private:
+  void initMpv(mpv_handle *handle) {
+    mpv_opengl_init_params gl_init = {
+        .get_proc_address = [](void *ctx, const char *name) -> void * {
+          Q_UNUSED(ctx)
+          auto *c = QOpenGLContext::currentContext();
+          return c ? reinterpret_cast<void *>(c->getProcAddress(name))
+                   : nullptr;
+        },
+        .get_proc_address_ctx = nullptr};
+
+    int advanced = 0;
+    mpv_render_param params[] = {
+        {MPV_RENDER_PARAM_API_TYPE,
+         const_cast<char *>(MPV_RENDER_API_TYPE_OPENGL)},
+        {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init},
+        {MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced},
+        {MPV_RENDER_PARAM_INVALID, nullptr}};
+
+    if (mpv_render_context_create(&m_mpv_render, handle, params) < 0) {
+      qWarning() << "Failed to create mpv render context in FBO renderer";
+      return;
+    }
+
+    // Pass m_item (which is a QQuickItem/QObject) instead of this (MpvRenderer)
+    mpv_render_context_set_update_callback(
+        m_mpv_render,
+        [](void *ctx) {
+          auto *item = static_cast<QQuickItem *>(ctx);
+          QMetaObject::invokeMethod(item, "update", Qt::QueuedConnection);
+        },
+        const_cast<MpvVideoItem *>(m_item));
+  }
+  const MpvVideoItem *m_item = nullptr;
+  mpv_render_context *m_mpv_render = nullptr;
+};
+// --- MpvVideoItem Implementation ---
+MpvVideoItem::MpvVideoItem(QQuickItem *parent)
+    : QQuickFramebufferObject(parent) {
+  setMirrorVertically(false); // Matches standard GL texture mapping
+  setTextureFollowsItemSize(true);
+}
+// MpvVideoItem::MpvVideoItem(QQuickItem *parent)
+//     : QQuickFramebufferObject(parent) {
+//   setMirrorVertically(true); // Matches standard GL texture mapping
+//   setTextureFollowsItemSize(true);
+// }
+
+QQuickFramebufferObject::Renderer *MpvVideoItem::createRenderer() const {
+  return new MpvRenderer(this);
 }
 
 void MpvVideoItem::setPlayer(QObject *obj) {
@@ -40,7 +141,8 @@ void MpvVideoItem::setPlayer(QObject *obj) {
     return;
 
   m_mpv = backend->m_player.getHandle();
-  update();
+  emit playerChanged();
+  update(); // Triggers synchronize() in the renderer thread
 }
 
 void MpvVideoItem::initMpvRender() {
@@ -116,7 +218,7 @@ void MpvVideoItem::paintItem() {
   mpv_opengl_fbo fbo = {
       .fbo = fbo_id, .w = winW, .h = winH, .internal_format = 0};
 
-  int flip_y = 1;
+  int flip_y = 0;
   mpv_render_param params[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
                                {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
                                {MPV_RENDER_PARAM_INVALID, nullptr}};

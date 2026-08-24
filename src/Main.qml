@@ -12,6 +12,25 @@ ApplicationWindow {
     width: screen.width
     height: screen.height
 
+    function toggleFullScreen() {
+        if (visibility === Window.FullScreen) {
+            visibility = Window.Windowed;
+        } else {
+            visibility = Window.FullScreen;
+        }
+    }
+
+    // Global keyboard shortcut that works anywhere in the window
+    Shortcut {
+        sequence: "F11"
+        onActivated: window_root.toggleFullScreen()
+    }
+
+    Shortcut {
+        sequence: "StandardKey.FullScreen"
+        onActivated: window_root.toggleFullScreen()
+    }
+
     FileDialog {
         id: openDialog
         title: "Open Video"
@@ -52,8 +71,10 @@ ApplicationWindow {
                 Keys.onPressed: event => {
                     // 44 -> ,
                     // 46 -> .
-                    // 60 -> <
-                    // 62 -> >
+                    // 60 -> < = five frames
+                    // 62 -> > = five frames
+		    // ctrl + < = 50 frames
+		    // ctrl + > = 50 frames
                     if (event.modifiers & Qt.ControlModifier) {
                         switch (event.key) {
                         case 72:

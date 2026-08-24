@@ -2,31 +2,36 @@
 
 #include <QQuickItem>
 #include <mpv/render.h>
+#pragma once
 
-class MpvVideoItem : public QQuickItem {
+#include <QQuickFramebufferObject>
+#include <mpv/client.h>
+#include <mpv/render_gl.h>
+
+class MpvVideoItem : public QQuickFramebufferObject {
   Q_OBJECT
   QML_ELEMENT
-
 public:
   explicit MpvVideoItem(QQuickItem *parent = nullptr);
-  ~MpvVideoItem();
+  ~MpvVideoItem() override = default;
 
-  // Allows binding the player instance from QML
-  Q_INVOKABLE void setPlayer(QObject *backendObj);
+  Renderer *createRenderer() const override;
+
+  Q_INVOKABLE void setPlayer(QObject *obj);
+  mpv_handle *mpvHandle() const { return m_mpv; }
 
 protected:
   void geometryChange(const QRectF &newGeometry,
                       const QRectF &oldGeometry) override;
+signals:
+  void playerChanged();
 
 private slots:
   void initMpvRender();
   void paintItem();
-  // void onMpvUpdate(void *ctx);
 
 private:
-  mpv_render_context *m_mpv_render = nullptr;
-  mpv_handle *m_mpv;
+  mpv_handle *m_mpv = nullptr;
   bool m_initialized = false;
-
-  static void *get_proc_address(void *ctx, const char *name);
+  mpv_render_context *m_mpv_render = nullptr;
 };
