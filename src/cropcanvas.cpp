@@ -2,7 +2,6 @@
 #include <QBrush>
 #include <QFont>
 #include <QPen>
-#include <qlogging.h>
 #include <qnamespace.h>
 
 CropCanvas::CropCanvas(QQuickItem *parent)
@@ -178,12 +177,6 @@ void CropCanvas::moveLeft(bool tiny) {
       r.setRight(r.right() + -translateFactor);
     }
   } else {
-    if (topSelected || bottomSelected) {
-      topSelected = false;
-      bottomSelected = false;
-      update();
-      return;
-    }
     r.translate(-translateFactor, 0.0);
   }
 
@@ -211,13 +204,6 @@ void CropCanvas::moveRight(bool tiny) {
       r.setRight(r.right() + translateFactor);
     }
   } else {
-    if (topSelected || bottomSelected) {
-      topSelected = false;
-      bottomSelected = false;
-      update();
-      return;
-    }
-
     r.translate(translateFactor, 0.0);
   }
   if (r.left() + r.width() > width()) {
@@ -227,13 +213,9 @@ void CropCanvas::moveRight(bool tiny) {
   m_rect = r.normalized();
   emit cropRectChanged(m_rect);
   update();
-  width();
-
-  // if (r.right() > )
 }
 
 void CropCanvas::moveTop(bool tiny) {
-  // qDebug() << (tiny ? "tiny" : "more") << "top";
   double translateFactor = tiny ? 1.0 : 10.0;
   QRectF r = m_rect;
 
@@ -246,25 +228,17 @@ void CropCanvas::moveTop(bool tiny) {
       r.setBottom(r.bottom() - translateFactor);
     }
   } else {
-    if (rightSelected || leftSelected) {
-      rightSelected = false;
-      leftSelected = false;
-      update();
-    }
     r.translate(0.0, -translateFactor);
   }
   if (r.top() < 0.0) { // undo because bounds exceeded
     r.translate(0.0, translateFactor);
   }
-  qDebug() << r.bottom() - r.height() << "B + H";
   m_rect = r.normalized();
   emit cropRectChanged(m_rect);
   update();
-  height();
 }
 
 void CropCanvas::moveBottom(bool tiny) {
-  // qDebug() << (tiny ? "tiny" : "more") << "bottom";
   double translateFactor = tiny ? 1.0 : 10.0;
   QRectF r = m_rect;
 
@@ -277,11 +251,6 @@ void CropCanvas::moveBottom(bool tiny) {
       r.setTop(r.top() + translateFactor);
     }
   } else {
-    if (rightSelected || leftSelected) {
-      rightSelected = false;
-      leftSelected = false;
-      update();
-    }
     r.translate(0.0, translateFactor);
   }
 
@@ -293,9 +262,6 @@ void CropCanvas::moveBottom(bool tiny) {
   m_rect = r.normalized();
   emit cropRectChanged(m_rect);
   update();
-  height();
-
-  // qDebug() << r.bottom() - r.height() << "B + M";
 }
 // at any point, (left or right) AND (top or bottom)
 void CropCanvas::selectLeft() {
