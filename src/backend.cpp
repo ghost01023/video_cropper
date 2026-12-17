@@ -1,18 +1,41 @@
+// backend.cpp
 #include "backend.h"
 
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QSaveFile>
 #include <QLocale>
+#include <QSaveFile>
 #include <QScreen>
+#include <QStandardPaths>
 #include <algorithm>
 #include <cmath>
+#include <set>
 
 Backend::Backend(QObject *parent) : QObject(parent), m_player(this) {
+  m_seekGuardTimer.setSingleShot(true);
+  m_seekGuardTimer.setInterval(250);
+  connect(&m_seekGuardTimer, &QTimer::timeout, this,
+          [this] { m_seekGuardActive = false; });
+
+  m_scrubExactTimer.setSingleShot(true);
+  m_scrubExactTimer.setInterval(70);
+  connect(&m_scrubExactTimer, &QTimer::timeout, this, [this] {
+    if (!m_hasQueuedExactSeek)
+      return;
+    const qulonglong target = m_queuedExactSeekFrame;
+    m_hasQueuedExactSeek = false;
+    m_targetSeekFrame = target;
+    m_seekGuardActive = true;
+    m_seekGuardTimer.start();
+    dispatchMpvSeek(target, true);
+  });
+
   connect(&m_exportProcess, &QProcess::readyReadStandardOutput, this, [this] {
     if (m_exportConcatenating)
       return;
@@ -20,33 +43,30 @@ Backend::Backend(QObject *parent) : QObject(parent), m_player(this) {
     const int lastNewline = m_exportOutputBuffer.lastIndexOf('\n');
     if (lastNewline < 0)
       return;
-    const QByteArray completeLines =
-        m_exportOutputBuffer.left(lastNewline + 1);
+    const QByteArray completeLines = m_exportOutputBuffer.left(lastNewline + 1);
     m_exportOutputBuffer.remove(0, lastNewline + 1);
     const QList<QByteArray> lines = completeLines.split('\n');
     const double duration =
-        m_player.frameRate() > 0
+        m_player.frameRate() > 0.0 && m_exportFrameEnd > m_exportFrameOffset
             ? static_cast<double>(m_exportFrameEnd - m_exportFrameOffset) /
                   m_player.frameRate()
             : 0.0;
     for (const QByteArray &line : lines) {
-      if (!line.startsWith("out_time_us=") || duration <= 0)
+      if (!line.startsWith("out_time_us=") || duration <= 0.0)
         continue;
       bool valid = false;
       const double elapsed =
           line.mid(sizeof("out_time_us=") - 1).toDouble(&valid) / 1e6;
       if (!valid)
         continue;
-      const int perChunk = duration > 0
-                               ? static_cast<int>(elapsed / duration * 100.0)
-                               : 0;
-      const int progress = m_exportTotalChunks > 0
-                               ? std::clamp(
-                                     (m_exportCompletedChunks * 100 +
-                                      std::min(perChunk, 99)) /
-                                         m_exportTotalChunks,
-                                     0, 99)
-                               : 0;
+      const int perChunk =
+          std::clamp(static_cast<int>(elapsed / duration * 100.0), 0, 99);
+      const int progress =
+          m_exportTotalChunks > 0
+              ? std::clamp((m_exportCompletedChunks * 100 + perChunk) /
+                               m_exportTotalChunks,
+                           0, 99)
+              : 0;
       if (progress != m_exportProgress) {
         m_exportProgress = progress;
         emit exportProgressChanged();
@@ -61,12 +81,29 @@ Backend::Backend(QObject *parent) : QObject(parent), m_player(this) {
             if (!m_exporting)
               return;
             if (error == QProcess::FailedToStart) {
-              failExport("Could not start FFmpeg. Make sure ffmpeg is installed and on PATH.");
+              failExport("Could not start FFmpeg. Make sure ffmpeg is "
+                         "installed and on PATH.");
             }
           });
 
   connect(&m_player, &MpvPlayer::framePositionChanged, this,
-          [this](uint64_t frame) { setCurrentFrame(frame); });
+          [this](uint64_t frame) {
+            if (m_seekGuardActive) {
+              if (m_hasQueuedExactSeek)
+                return;
+              const qulonglong tol =
+                  m_player.isPaused()
+                      ? 0
+                      : std::max<qulonglong>(
+                            2, static_cast<qulonglong>(
+                                   std::ceil(m_player.frameRate() * 0.25)));
+              if (frame < m_targetSeekFrame || frame > m_targetSeekFrame + tol)
+                return;
+              m_seekGuardActive = false;
+              m_seekGuardTimer.stop();
+            }
+            setCurrentFrame(frame);
+          });
   connect(&m_player, &MpvPlayer::frameCountChanged, this,
           [this](uint64_t count) {
             m_frameCount = count;
@@ -78,6 +115,84 @@ Backend::Backend(QObject *parent) : QObject(parent), m_player(this) {
     else
       setMarkedPlayback(false);
   });
+
+  const QString cachePath =
+      QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+  if (cachePath.isEmpty() ||
+      !QDir().mkpath(QDir(cachePath).filePath("frame-previews"))) {
+    qWarning() << "Could not create frame preview cache.";
+  } else {
+    m_previewDirectory = QDir(cachePath).filePath("frame-previews");
+  }
+  connect(
+      &m_previewProcess,
+      qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+      [this](int exitCode, QProcess::ExitStatus exitStatus) {
+        const bool stale = (m_activePreviewRequestId != m_previewRequestId);
+        const QString finishedPath = m_activePreviewPath;
+        const qulonglong finishedFrame = m_activePreviewFrame;
+        m_activePreviewPath.clear();
+
+        if (stale && !finishedPath.isEmpty())
+          QFile::remove(finishedPath);
+
+        if (m_previewPending) {
+          startFramePreviewProcess();
+          return;
+        }
+        if (stale)
+          return;
+        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+          if (!finishedPath.isEmpty())
+            QFile::remove(finishedPath);
+          const QString error =
+              QString::fromLocal8Bit(m_previewProcess.readAllStandardError())
+                  .trimmed();
+          if (!error.isEmpty())
+            qWarning().noquote() << "Frame preview extraction failed:" << error;
+          return;
+        }
+        if (finishedPath.isEmpty() || !QFileInfo::exists(finishedPath) ||
+            QFileInfo(finishedPath).size() == 0) {
+          qWarning() << "Frame preview extraction produced no image for frame"
+                     << finishedFrame;
+          return;
+        }
+        if (!m_previousPreviewPath.isEmpty() &&
+            m_previousPreviewPath != finishedPath) {
+          QFile::remove(m_previousPreviewPath);
+        }
+        m_previousPreviewPath = m_previewImagePath;
+        m_previewImagePath = finishedPath;
+        m_previewFrame = finishedFrame;
+        emit previewImageChanged();
+      });
+  connect(&m_previewProcess, &QProcess::errorOccurred, this,
+          [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+              qWarning() << "Could not start FFmpeg for the frame preview.";
+          });
+}
+
+Backend::~Backend() {
+  m_seekGuardTimer.stop();
+  m_scrubExactTimer.stop();
+  m_exportProcess.disconnect(this);
+  m_previewProcess.disconnect(this);
+  if (m_exportProcess.state() != QProcess::NotRunning) {
+    m_exportProcess.kill();
+    m_exportProcess.waitForFinished(1000);
+  }
+  if (m_previewProcess.state() != QProcess::NotRunning) {
+    m_previewProcess.kill();
+    m_previewProcess.waitForFinished(1000);
+  }
+  if (!m_previewImagePath.isEmpty())
+    QFile::remove(m_previewImagePath);
+  if (!m_previousPreviewPath.isEmpty())
+    QFile::remove(m_previousPreviewPath);
+  if (!m_activePreviewPath.isEmpty())
+    QFile::remove(m_activePreviewPath);
 }
 
 QString Backend::title() const { return m_title; }
@@ -87,11 +202,21 @@ double Backend::frameRate() const { return m_player.frameRate(); }
 int Backend::sourceWidth() const { return m_player.videoWidth(); }
 int Backend::sourceHeight() const { return m_player.videoHeight(); }
 bool Backend::sourceHasAudio() const { return m_player.hasAudio(); }
+QUrl Backend::previewImageUrl() const {
+  return m_previewImagePath.isEmpty() ? QUrl()
+                                      : QUrl::fromLocalFile(m_previewImagePath);
+}
+qulonglong Backend::previewFrame() const { return m_previewFrame; }
 QRectF Backend::currentCrop() const { return m_currentCrop; }
 bool Backend::currentHasKeyframe() const {
   return hasKeyframeAt(m_currentFrame);
 }
+bool Backend::isKeyframeAt(qulonglong frame) const {
+  return hasKeyframeAt(frame);
+}
 int Backend::selectedBar() const {
+  if (m_selectionCursor >= 0 && m_selectionCursor < m_bars.size())
+    return m_selectionCursor;
   return m_selectedBars.isEmpty() ? -1 : m_selectedBars.last();
 }
 QVariantList Backend::selectedBars() const {
@@ -103,7 +228,8 @@ QVariantList Backend::selectedBars() const {
 bool Backend::markedPlayback() const { return m_markedPlayback; }
 bool Backend::hasPendingBar() const { return m_hasPendingBar; }
 QString Backend::loopMode() const {
-  return m_playbackLoop == PlaybackLoop::CurrentBar ? "One bar" : "Marked sequence";
+  return m_playbackLoop == PlaybackLoop::CurrentBar ? "One bar"
+                                                    : "Marked sequence";
 }
 bool Backend::exporting() const { return m_exporting; }
 int Backend::exportProgress() const { return m_exportProgress; }
@@ -117,9 +243,27 @@ bool Backend::sameCrop(const QRectF &first, const QRectF &second) {
          std::abs(first.height() - second.height()) < epsilon;
 }
 
+bool Backend::isFrameInCompletedBar(qulonglong frame) const {
+  return std::any_of(m_bars.cbegin(), m_bars.cend(), [frame](const Bar &bar) {
+    return frame >= bar.start && frame <= bar.end;
+  });
+}
+
+bool Backend::canEditPendingBar(qulonglong frame) const {
+  if (!m_hasPendingBar || frame < m_pendingBar.start)
+    return false;
+  for (const Bar &bar : m_bars) {
+    if (bar.start > m_pendingBar.start)
+      return frame < bar.start;
+  }
+  return true;
+}
+
 bool Backend::hasKeyframeAt(qulonglong frame) const {
-  if (m_hasPendingBar && m_pendingBar.keyframes.contains(frame))
+  if (m_hasPendingBar && canEditPendingBar(frame) &&
+      m_pendingBar.keyframes.contains(frame)) {
     return true;
+  }
   return std::any_of(m_bars.cbegin(), m_bars.cend(), [frame](const Bar &bar) {
     return bar.keyframes.contains(frame);
   });
@@ -142,6 +286,65 @@ QVariantList Backend::timelineBars() const {
   return result;
 }
 
+QVariantList Backend::keyframeFrames() const {
+  std::set<qulonglong> uniqueFrames;
+  for (const Bar &bar : m_bars) {
+    for (auto it = bar.keyframes.cbegin(); it != bar.keyframes.cend(); ++it)
+      uniqueFrames.insert(it.key());
+  }
+  if (m_hasPendingBar) {
+    for (auto it = m_pendingBar.keyframes.cbegin();
+         it != m_pendingBar.keyframes.cend(); ++it) {
+      if (canEditPendingBar(it.key()))
+        uniqueFrames.insert(it.key());
+    }
+  }
+
+  QVariantList result;
+  result.reserve(static_cast<int>(uniqueFrames.size()));
+  for (qulonglong frame : uniqueFrames)
+    result.append(QVariant::fromValue(frame));
+  return result;
+}
+
+void Backend::shiftIndicesAfterInsert(int insertPos) {
+  for (int &index : m_selectedBars) {
+    if (index >= insertPos)
+      ++index;
+  }
+  if (m_selectionAnchor >= insertPos)
+    ++m_selectionAnchor;
+  if (m_selectionCursor >= insertPos)
+    ++m_selectionCursor;
+  if (m_playbackBar >= insertPos)
+    ++m_playbackBar;
+}
+
+void Backend::clearSeekState() {
+  m_scrubExactTimer.stop();
+  m_seekGuardTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_seekGuardActive = false;
+  m_lastSeekTimer.invalidate();
+}
+
+void Backend::clearPreviewState() {
+  ++m_previewRequestId;
+  m_previewPending = false;
+  m_pendingPreviewPath.clear();
+  m_pendingPreviewFrame = 0;
+  if (m_previewProcess.state() != QProcess::NotRunning)
+    m_previewProcess.kill();
+  if (!m_previewImagePath.isEmpty())
+    QFile::remove(m_previewImagePath);
+  if (!m_previousPreviewPath.isEmpty())
+    QFile::remove(m_previousPreviewPath);
+  m_previewImagePath.clear();
+  m_previousPreviewPath.clear();
+  m_previewFrame = 0;
+  emit previewImageChanged();
+}
+
 void Backend::setTitle(const QString &text) {
   if (m_title == text)
     return;
@@ -156,42 +359,59 @@ void Backend::setStatus(const QString &text) {
   emit statusChanged();
 }
 
-void Backend::setCurrentFrame(qulonglong frame) {
+void Backend::setCurrentFrame(qulonglong frame, bool checkMarkedPlayback) {
   if (m_frameCount > 0)
     frame = std::min(frame, m_frameCount - 1);
   if (m_currentFrame == frame)
     return;
   m_currentFrame = frame;
+  updateCropForFrame(frame);
   emit currentFrameChanged();
   emit currentHasKeyframeChanged();
-  updateCropForFrame(frame);
-  handleMarkedPlaybackFrame(frame);
+  if (checkMarkedPlayback)
+    handleMarkedPlaybackFrame(frame);
 }
 
 void Backend::openVideo() { setStatus("Choose a video to open."); }
 
 void Backend::openVideo(const QUrl &url) {
+  if (m_exporting) {
+    setStatus(
+        "Wait for the current export to finish before opening another video.");
+    return;
+  }
+
   const QString path = url.toLocalFile();
   if (path.isEmpty() || !QFileInfo::exists(path)) {
     setStatus("The selected video could not be found.");
     return;
   }
 
+  clearSeekState();
   if (!m_player.loadFile(path)) {
     setStatus("Could not read video frame information.");
     return;
   }
 
   m_sourcePath = path;
+  clearPreviewState();
   m_bars.clear();
+  m_pendingBar = Bar{};
   m_hasPendingBar = false;
-  emit pendingBarChanged();
   m_selectedBars.clear();
   m_selectionAnchor = -1;
+  m_selectionCursor = -1;
+  m_playbackBar = -1;
+  m_playbackLoop = PlaybackLoop::MarkedSequence;
   setMarkedPlayback(false);
   m_currentFrame = 0;
   m_frameCount = m_player.frameCount();
   m_currentCrop = QRectF(0, 0, 1, 1);
+
+  m_player.setPaused(true);
+
+  emit pendingBarChanged();
+  emit loopModeChanged();
   emit currentFrameChanged();
   emit frameCountChanged();
   emit timelineChanged();
@@ -199,19 +419,39 @@ void Backend::openVideo(const QUrl &url) {
   emit currentHasKeyframeChanged();
   emit currentCropChanged();
   setStatus(QString("Opened %1").arg(QFileInfo(path).fileName()));
-  togglePause();
 }
 
 bool Backend::togglePause() {
   if (!m_player.isPaused())
     return m_player.setPaused(true);
-  if (m_markedPlayback)
-    return m_player.setPaused(false);
+
+  if (m_hasQueuedExactSeek) {
+    const qulonglong target = m_queuedExactSeekFrame;
+    m_scrubExactTimer.stop();
+    m_hasQueuedExactSeek = false;
+    m_targetSeekFrame = target;
+    m_seekGuardActive = true;
+    m_seekGuardTimer.start();
+    dispatchMpvSeek(target, true);
+  }
+
+  if (m_markedPlayback) {
+    const bool validPlayback = m_playbackBar >= 0 &&
+                               m_playbackBar < m_bars.size() &&
+                               (m_playbackLoop == PlaybackLoop::CurrentBar ||
+                                m_bars.at(m_playbackBar).marked);
+    if (validPlayback)
+      return m_player.setPaused(false);
+    setMarkedPlayback(false);
+    m_playbackBar = -1;
+  }
+
   if (std::any_of(m_bars.cbegin(), m_bars.cend(),
                   [](const Bar &bar) { return bar.marked; })) {
     startMarkedPlayback();
     return m_markedPlayback;
   }
+
   const bool ok = m_player.togglePause();
   if (!ok)
     setStatus("Playback could not be toggled.");
@@ -245,8 +485,7 @@ void Backend::handleMarkedPlaybackFrame(qulonglong frame) {
 }
 
 void Backend::advanceMarkedPlayback() {
-  if (!m_markedPlayback || m_playbackBar < 0 ||
-      m_playbackBar >= m_bars.size())
+  if (!m_markedPlayback || m_playbackBar < 0 || m_playbackBar >= m_bars.size())
     return;
 
   int next = m_playbackLoop == PlaybackLoop::CurrentBar
@@ -262,13 +501,21 @@ void Backend::advanceMarkedPlayback() {
   }
   if (next < 0) {
     setMarkedPlayback(false);
+    m_playbackBar = -1;
     m_player.setPaused(true);
     return;
   }
 
   m_playbackBar = next;
-  if (!m_player.seekToFrame(m_bars.at(next).start) ||
-      !m_player.setPaused(false)) {
+  const qulonglong target = m_bars.at(next).start;
+  m_scrubExactTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_targetSeekFrame = target;
+  m_seekGuardActive = true;
+  m_seekGuardTimer.start();
+  dispatchMpvSeek(target, true);
+  setCurrentFrame(target, false);
+  if (!m_player.setPaused(false)) {
     setMarkedPlayback(false);
     setStatus("Marked-bar playback could not advance.");
   }
@@ -297,7 +544,14 @@ void Backend::startMarkedPlayback() {
                                    m_currentFrame <= m_bars.at(first).end
                                ? m_currentFrame
                                : m_bars.at(first).start;
-  if (!m_player.seekToFrame(start) || !m_player.setPaused(false)) {
+  m_scrubExactTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_targetSeekFrame = start;
+  m_seekGuardActive = true;
+  m_seekGuardTimer.start();
+  dispatchMpvSeek(start, true);
+  setCurrentFrame(start, false);
+  if (!m_player.setPaused(false)) {
     setMarkedPlayback(false);
     setStatus("Could not start marked-bar playback.");
     return;
@@ -316,7 +570,7 @@ void Backend::loopCurrentBar() {
   }
   if (index < 0)
     index = selectedBar();
-  if (index < 0) {
+  if (index < 0 || index >= m_bars.size()) {
     setStatus("Select a bar or place the playhead inside one to loop it.");
     return;
   }
@@ -324,8 +578,15 @@ void Backend::loopCurrentBar() {
   m_playbackLoop = PlaybackLoop::CurrentBar;
   emit loopModeChanged();
   setMarkedPlayback(true);
-  if (!m_player.seekToFrame(m_bars.at(index).start) ||
-      !m_player.setPaused(false)) {
+  const qulonglong start = m_bars.at(index).start;
+  m_scrubExactTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_targetSeekFrame = start;
+  m_seekGuardActive = true;
+  m_seekGuardTimer.start();
+  dispatchMpvSeek(start, true);
+  setCurrentFrame(start, false);
+  if (!m_player.setPaused(false)) {
     setMarkedPlayback(false);
     setStatus("Could not start bar loop.");
     return;
@@ -342,13 +603,14 @@ void Backend::loopMarkedSequence() {
 void Backend::moveBarSelection(int delta, bool extend) {
   if (m_bars.isEmpty())
     return;
-  const int current = selectedBar() < 0
-                          ? 0
-                          : selectedBar();
+  const int current =
+      (m_selectionCursor >= 0 && m_selectionCursor < m_bars.size())
+          ? m_selectionCursor
+          : (m_selectedBars.isEmpty() ? 0 : m_selectedBars.last());
   const int next =
       std::clamp(current + delta, 0, static_cast<int>(m_bars.size()) - 1);
   if (extend) {
-    if (m_selectionAnchor < 0)
+    if (m_selectionAnchor < 0 || m_selectionAnchor >= m_bars.size())
       m_selectionAnchor = current;
     m_selectedBars.clear();
     const int first = std::min(m_selectionAnchor, next);
@@ -359,11 +621,10 @@ void Backend::moveBarSelection(int delta, bool extend) {
     m_selectionAnchor = next;
     m_selectedBars = {next};
   }
+  m_selectionCursor = next;
   emit timelineChanged();
   emit selectionChanged();
-  setStatus(QString("Selected bar %1 of %2.")
-                .arg(next + 1)
-                .arg(m_bars.size()));
+  setStatus(QString("Selected bar %1 of %2.").arg(next + 1).arg(m_bars.size()));
 }
 
 void Backend::toggleSelectedMarks() {
@@ -384,13 +645,22 @@ void Backend::toggleSelectedMarks() {
     }
     m_selectedBars = {current};
     m_selectionAnchor = current;
+    m_selectionCursor = current;
   }
 
-  const bool mark = !std::all_of(
-      m_selectedBars.cbegin(), m_selectedBars.cend(),
-      [this](int index) { return m_bars.at(index).marked; });
+  const bool mark =
+      !std::all_of(m_selectedBars.cbegin(), m_selectedBars.cend(),
+                   [this](int index) { return m_bars.at(index).marked; });
   for (int index : m_selectedBars)
     m_bars[index].marked = mark;
+
+  if (m_markedPlayback && m_playbackLoop == PlaybackLoop::MarkedSequence &&
+      !std::any_of(m_bars.cbegin(), m_bars.cend(),
+                   [](const Bar &bar) { return bar.marked; })) {
+    setMarkedPlayback(false);
+    m_playbackBar = -1;
+  }
+
   emit timelineChanged();
   emit selectionChanged();
   setStatus(mark ? "Selected bars marked." : "Selected bars unmarked.");
@@ -405,27 +675,31 @@ void Backend::invertSelectedMarks() {
     setStatus("Inverted marks on all bars.");
   } else {
     for (int index : m_selectedBars)
-      m_bars[index].marked = !m_bars.at(index).marked;
+      m_bars[index].marked = !m_bars[index].marked;
     setStatus("Inverted marks on selected bars.");
   }
+
+  if (m_markedPlayback && m_playbackLoop == PlaybackLoop::MarkedSequence &&
+      !std::any_of(m_bars.cbegin(), m_bars.cend(),
+                   [](const Bar &bar) { return bar.marked; })) {
+    setMarkedPlayback(false);
+    m_playbackBar = -1;
+  }
+
   emit timelineChanged();
 }
 
 void Backend::splitBarAtCurrentFrame() {
-  if (!m_selectedBars.isEmpty() && m_selectedBars.size() != 1) {
-    setStatus("Select one bar before splitting.");
-    return;
-  }
-  int index = selectedBar();
-  if (index < 0 || index >= m_bars.size()) {
-    for (int i = 0; i < m_bars.size(); ++i) {
-      if (m_currentFrame >= m_bars.at(i).start &&
-          m_currentFrame <= m_bars.at(i).end) {
-        index = i;
-        break;
-      }
+  int index = -1;
+  for (int i = 0; i < m_bars.size(); ++i) {
+    if (m_currentFrame >= m_bars.at(i).start &&
+        m_currentFrame <= m_bars.at(i).end) {
+      index = i;
+      break;
     }
   }
+  if (index < 0 && m_selectedBars.size() == 1)
+    index = m_selectedBars.first();
   if (index < 0 || index >= m_bars.size()) {
     setStatus("Place the playhead inside a bar to split it.");
     return;
@@ -433,7 +707,8 @@ void Backend::splitBarAtCurrentFrame() {
 
   const Bar original = m_bars.at(index);
   if (m_currentFrame <= original.start || m_currentFrame > original.end) {
-    setStatus("The split point must be after the bar start and no later than its end.");
+    setStatus("The split point must be after the bar start and no later than "
+              "its end.");
     return;
   }
 
@@ -461,11 +736,15 @@ void Backend::splitBarAtCurrentFrame() {
 
   m_bars[index] = left;
   m_bars.insert(index + 1, right);
+  if (m_playbackBar > index)
+    ++m_playbackBar;
   m_selectedBars = {index, index + 1};
   m_selectionAnchor = index;
+  m_selectionCursor = index + 1;
   emit timelineChanged();
   emit selectionChanged();
   emit currentHasKeyframeChanged();
+  updateCropForFrame(m_currentFrame);
   setStatus(QString("Split bar at frame %1.").arg(m_currentFrame));
 }
 
@@ -474,8 +753,8 @@ void Backend::joinSelectedBars() {
     setStatus("Select exactly two neighboring bars with Shift+H/L to join.");
     return;
   }
-  const int firstIndex = m_selectedBars.at(0);
-  const int secondIndex = m_selectedBars.at(1);
+  const int firstIndex = std::min(m_selectedBars.at(0), m_selectedBars.at(1));
+  const int secondIndex = std::max(m_selectedBars.at(0), m_selectedBars.at(1));
   if (secondIndex != firstIndex + 1 || firstIndex < 0 ||
       secondIndex >= m_bars.size()) {
     setStatus("Only consecutive timeline bars can be joined.");
@@ -489,9 +768,10 @@ void Backend::joinSelectedBars() {
   joined.end = right.end;
   joined.marked = left.marked || right.marked;
   joined.keyframes = left.keyframes;
-  joined.keyframes.remove(left.end);
+  if (left.end != left.start)
+    joined.keyframes.remove(left.end);
   for (auto it = right.keyframes.cbegin(); it != right.keyframes.cend(); ++it) {
-    if (it.key() != right.start)
+    if (it.key() != right.start || right.start == right.end)
       joined.keyframes.insert(it.key(), it.value());
   }
   if (joined.keyframes.isEmpty()) {
@@ -503,6 +783,7 @@ void Backend::joinSelectedBars() {
   m_bars.removeAt(secondIndex);
   m_selectedBars = {firstIndex};
   m_selectionAnchor = firstIndex;
+  m_selectionCursor = firstIndex;
   if (m_playbackBar == secondIndex)
     m_playbackBar = firstIndex;
   else if (m_playbackBar > secondIndex)
@@ -514,14 +795,170 @@ void Backend::joinSelectedBars() {
   setStatus("Joined selected bars and removed the boundary crop keys.");
 }
 
-bool Backend::frameNext() { return m_player.frameNext(); }
-bool Backend::framePrevious() { return m_player.framePrevious(); }
+bool Backend::frameNext() {
+  m_scrubExactTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_seekGuardActive = false;
+  m_seekGuardTimer.stop();
+  mpv_handle *handle = m_player.getHandle();
+  if (!handle)
+    return false;
+  const char *cmd[] = {"frame-step", nullptr};
+  return mpv_command_async(handle, 0, cmd) >= 0;
+}
+
+bool Backend::framePrevious() {
+  m_scrubExactTimer.stop();
+  m_hasQueuedExactSeek = false;
+  m_seekGuardActive = false;
+  m_seekGuardTimer.stop();
+  mpv_handle *handle = m_player.getHandle();
+  if (!handle)
+    return false;
+  const char *cmd[] = {"frame-back-step", nullptr};
+  return mpv_command_async(handle, 0, cmd) >= 0;
+}
+
+void Backend::dispatchMpvSeek(qulonglong frameNo, bool exact) {
+  mpv_handle *handle = m_player.getHandle();
+  const double fps = m_player.frameRate();
+  if (!handle || fps <= 0.0)
+    return;
+
+  const double seconds = (static_cast<double>(frameNo) + 0.001) / fps;
+  const QByteArray sec = QByteArray::number(seconds, 'f', 6);
+  const char *flags = exact ? "absolute+exact" : "absolute+keyframes";
+  const char *cmd[] = {"seek", sec.constData(), flags, nullptr};
+  if (mpv_command_async(handle, 0, cmd) < 0)
+    m_player.seekToFrame(frameNo);
+}
 
 bool Backend::seekToFrame(qulonglong frameNo) {
-  if (!m_player.seekToFrame(frameNo))
-    return false;
+  if (m_frameCount > 0)
+    frameNo = std::min(frameNo, m_frameCount - 1);
+
+  mpv_handle *handle = m_player.getHandle();
+  if (!handle || m_player.frameRate() <= 0.0) {
+    if (!m_player.seekToFrame(frameNo))
+      return false;
+    setCurrentFrame(frameNo);
+    return true;
+  }
+
+  const bool rapidScrub =
+      m_lastSeekTimer.isValid() && m_lastSeekTimer.elapsed() < 50;
+  m_lastSeekTimer.restart();
+
+  m_targetSeekFrame = frameNo;
+  m_seekGuardActive = true;
+  m_seekGuardTimer.start();
+
+  if (rapidScrub) {
+    m_queuedExactSeekFrame = frameNo;
+    m_hasQueuedExactSeek = true;
+    dispatchMpvSeek(frameNo, false);
+    m_scrubExactTimer.start();
+  } else {
+    m_scrubExactTimer.stop();
+    m_hasQueuedExactSeek = false;
+    dispatchMpvSeek(frameNo, true);
+  }
+
   setCurrentFrame(frameNo);
   return true;
+}
+
+int Backend::barIndexContaining(qulonglong frame) const {
+  for (int i = 0; i < m_bars.size(); ++i) {
+    if (frame >= m_bars.at(i).start && frame <= m_bars.at(i).end)
+      return i;
+  }
+  if (canEditPendingBar(frame))
+    return -2;
+  return -1;
+}
+
+void Backend::addCropKeyframeAtCurrentFrame() {
+  const int index = barIndexContaining(m_currentFrame);
+  if (index == -1) {
+    setStatus("The current frame is not inside a bar.");
+    return;
+  }
+  QMap<qulonglong, QRectF> *keyframes =
+      index == -2 ? &m_pendingBar.keyframes : &m_bars[index].keyframes;
+  if (keyframes->contains(m_currentFrame)) {
+    setStatus(QString("Frame %1 is already marked as a crop keyframe.")
+                  .arg(m_currentFrame));
+    return;
+  }
+  keyframes->insert(m_currentFrame, m_currentCrop);
+  emit timelineChanged();
+  emit currentHasKeyframeChanged();
+  setStatus(QString("Added crop keyframe at frame %1.").arg(m_currentFrame));
+}
+
+void Backend::removeCropKeyframeAtCurrentFrame() {
+  const int index = barIndexContaining(m_currentFrame);
+  if (index == -1) {
+    setStatus("The current frame is not inside a bar.");
+    return;
+  }
+  QMap<qulonglong, QRectF> *keyframes =
+      index == -2 ? &m_pendingBar.keyframes : &m_bars[index].keyframes;
+  if (!keyframes->contains(m_currentFrame)) {
+    setStatus(
+        QString("Frame %1 is not a marked crop keyframe.").arg(m_currentFrame));
+    return;
+  }
+  if (keyframes->size() <= 1) {
+    setStatus("A bar must keep at least one crop keyframe.");
+    return;
+  }
+  keyframes->remove(m_currentFrame);
+  emit timelineChanged();
+  emit currentHasKeyframeChanged();
+  updateCropForFrame(m_currentFrame);
+  setStatus(QString("Removed crop keyframe at frame %1.").arg(m_currentFrame));
+}
+
+void Backend::requestFramePreview(qulonglong frame) {
+  if (m_sourcePath.isEmpty() || m_frameCount == 0 ||
+      m_player.frameRate() <= 0.0 || m_previewDirectory.isEmpty()) {
+    setStatus("Open a video before browsing frame previews.");
+    return;
+  }
+  frame = std::min(frame, m_frameCount - 1);
+  ++m_previewRequestId;
+  m_pendingPreviewFrame = frame;
+  m_pendingPreviewPath =
+      QDir(m_previewDirectory)
+          .filePath(
+              QString("frame_%1_%2.jpg").arg(frame).arg(m_previewRequestId));
+  m_previewPending = true;
+  if (m_previewProcess.state() != QProcess::NotRunning) {
+    m_previewProcess.kill();
+    return;
+  }
+  startFramePreviewProcess();
+}
+
+void Backend::startFramePreviewProcess() {
+  if (!m_previewPending || m_sourcePath.isEmpty() ||
+      m_pendingPreviewPath.isEmpty() || m_player.frameRate() <= 0.0) {
+    return;
+  }
+  m_previewPending = false;
+  m_activePreviewFrame = m_pendingPreviewFrame;
+  m_activePreviewPath = m_pendingPreviewPath;
+  m_activePreviewRequestId = m_previewRequestId;
+  const double seconds = (static_cast<double>(m_activePreviewFrame) + 0.001) /
+                         m_player.frameRate();
+  m_previewProcess.setProgram(QStringLiteral("ffmpeg"));
+  m_previewProcess.setArguments(
+      {"-hide_banner", "-nostdin", "-loglevel", "error", "-ss",
+       QLocale::c().toString(seconds, 'f', 9), "-i", m_sourcePath, "-frames:v",
+       "1", "-vf", "scale=640:-2", "-q:v", "2", "-y", m_activePreviewPath});
+  m_previewProcess.start();
 }
 
 QRectF Backend::normalizedCrop(const QRectF &crop) {
@@ -542,9 +979,10 @@ QRectF Backend::normalizedCrop(const QRectF &crop) {
 }
 
 bool Backend::rangeOverlaps(qulonglong start, qulonglong end) const {
-  return std::any_of(m_bars.cbegin(), m_bars.cend(), [start, end](const Bar &bar) {
-    return start <= bar.end && end >= bar.start;
-  });
+  return std::any_of(m_bars.cbegin(), m_bars.cend(),
+                     [start, end](const Bar &bar) {
+                       return start <= bar.end && end >= bar.start;
+                     });
 }
 
 void Backend::beginBar() {
@@ -553,7 +991,7 @@ void Backend::beginBar() {
     return;
   }
   if (m_hasPendingBar) {
-    setStatus("Finish the current bar with O before starting another.");
+    setStatus("Finish the current bar with E before starting another.");
     return;
   }
   if (rangeOverlaps(m_currentFrame, m_currentFrame)) {
@@ -566,8 +1004,9 @@ void Backend::beginBar() {
   m_pendingBar.keyframes.insert(m_currentFrame, m_currentCrop);
   m_hasPendingBar = true;
   emit pendingBarChanged();
+  emit timelineChanged();
   emit currentHasKeyframeChanged();
-  setStatus(QString("Bar starts at frame %1; move to its end and press O.")
+  setStatus(QString("Bar starts at frame %1; move to its end and press E.")
                 .arg(m_currentFrame));
 }
 
@@ -582,25 +1021,44 @@ void Backend::endBar() {
   }
   if (rangeOverlaps(m_pendingBar.start, m_currentFrame)) {
     m_hasPendingBar = false;
+    m_pendingBar = Bar{};
     emit pendingBarChanged();
+    emit timelineChanged();
     emit currentHasKeyframeChanged();
+    updateCropForFrame(m_currentFrame);
     setStatus("That bar overlaps an existing bar and was discarded.");
     return;
   }
 
-  m_pendingBar.end = m_currentFrame;
-  m_pendingBar.keyframes.insert(m_currentFrame, m_currentCrop);
-  m_bars.append(m_pendingBar);
-  std::sort(m_bars.begin(), m_bars.end(),
-            [](const Bar &a, const Bar &b) { return a.start < b.start; });
+  Bar finishedBar = m_pendingBar;
+  finishedBar.end = m_currentFrame;
+  for (auto it = finishedBar.keyframes.begin();
+       it != finishedBar.keyframes.end();) {
+    if (it.key() > finishedBar.end)
+      it = finishedBar.keyframes.erase(it);
+    else
+      ++it;
+  }
+  finishedBar.keyframes.insert(finishedBar.end, m_currentCrop);
+
+  int insertPos = 0;
+  while (insertPos < m_bars.size() &&
+         m_bars.at(insertPos).start < finishedBar.start) {
+    ++insertPos;
+  }
+  m_bars.insert(insertPos, finishedBar);
+  shiftIndicesAfterInsert(insertPos);
+
   m_hasPendingBar = false;
+  m_pendingBar = Bar{};
   emit pendingBarChanged();
   emit timelineChanged();
+  emit selectionChanged();
   emit currentHasKeyframeChanged();
   updateCropForFrame(m_currentFrame);
   setStatus(QString("Bar created: frames %1-%2.")
-                .arg(m_pendingBar.start)
-                .arg(m_pendingBar.end));
+                .arg(finishedBar.start)
+                .arg(finishedBar.end));
 }
 
 void Backend::setCropForCurrentFrame(const QRectF &crop) {
@@ -610,11 +1068,6 @@ void Backend::setCropForCurrentFrame(const QRectF &crop) {
 
   m_currentCrop = adjusted;
   emit currentCropChanged();
-  if (m_hasPendingBar && m_currentFrame >= m_pendingBar.start) {
-    m_pendingBar.keyframes.insert(m_currentFrame, adjusted);
-    emit currentHasKeyframeChanged();
-    return;
-  }
 
   for (Bar &bar : m_bars) {
     if (m_currentFrame >= bar.start && m_currentFrame <= bar.end) {
@@ -624,9 +1077,17 @@ void Backend::setCropForCurrentFrame(const QRectF &crop) {
       return;
     }
   }
+
+  if (canEditPendingBar(m_currentFrame)) {
+    m_pendingBar.keyframes.insert(m_currentFrame, adjusted);
+    emit timelineChanged();
+    emit currentHasKeyframeChanged();
+  }
 }
 
 QRectF Backend::cropForBar(const Bar &bar, qulonglong frame) const {
+  if (bar.keyframes.isEmpty())
+    return QRectF(0, 0, 1, 1);
   auto upper = bar.keyframes.lowerBound(frame);
   if (upper == bar.keyframes.cbegin())
     return upper.value();
@@ -648,15 +1109,16 @@ QRectF Backend::cropForBar(const Bar &bar, qulonglong frame) const {
 
 void Backend::updateCropForFrame(qulonglong frame) {
   QRectF crop(0, 0, 1, 1);
+  bool matchedBar = false;
   for (const Bar &bar : m_bars) {
     if (frame >= bar.start && frame <= bar.end) {
       crop = cropForBar(bar, frame);
+      matchedBar = true;
       break;
     }
   }
-  if (m_hasPendingBar && frame >= m_pendingBar.start) {
+  if (!matchedBar && canEditPendingBar(frame))
     crop = cropForBar(m_pendingBar, frame);
-  }
   if (sameCrop(crop, m_currentCrop))
     return;
   m_currentCrop = crop;
@@ -669,6 +1131,16 @@ bool Backend::keyedFramePrevious() {
   for (const Bar &bar : m_bars) {
     for (auto it = bar.keyframes.cbegin(); it != bar.keyframes.cend(); ++it) {
       if (it.key() < m_currentFrame && (!found || it.key() > target)) {
+        target = it.key();
+        found = true;
+      }
+    }
+  }
+  if (m_hasPendingBar) {
+    for (auto it = m_pendingBar.keyframes.cbegin();
+         it != m_pendingBar.keyframes.cend(); ++it) {
+      if (canEditPendingBar(it.key()) && it.key() < m_currentFrame &&
+          (!found || it.key() > target)) {
         target = it.key();
         found = true;
       }
@@ -688,11 +1160,21 @@ bool Backend::keyedFrameNext() {
       }
     }
   }
+  if (m_hasPendingBar) {
+    for (auto it = m_pendingBar.keyframes.cbegin();
+         it != m_pendingBar.keyframes.cend(); ++it) {
+      if (canEditPendingBar(it.key()) && it.key() > m_currentFrame &&
+          (!found || it.key() < target)) {
+        target = it.key();
+        found = true;
+      }
+    }
+  }
   return found && seekToFrame(target);
 }
 
 QString Backend::cropExpression(const Bar &bar, int component,
-                                int frameOffset) const {
+                                qulonglong frameOffset) const {
   const auto valueFor = [component](const QRectF &crop) {
     switch (component) {
     case 0:
@@ -713,8 +1195,8 @@ QString Backend::cropExpression(const Bar &bar, int component,
     return component < 2 ? QStringLiteral("0") : QStringLiteral("1");
 
   const QString frame = frameOffset == 0
-                            ? QStringLiteral("N")
-                            : QStringLiteral("(N+%1)").arg(frameOffset);
+                            ? QStringLiteral("n")
+                            : QStringLiteral("(n+%1)").arg(frameOffset);
   QString expression = number(valueFor(bar.keyframes.last()));
   if (bar.keyframes.size() == 1)
     return expression;
@@ -738,78 +1220,124 @@ QString Backend::cropExpression(const Bar &bar, int component,
   }
   return expression;
 }
+QSize Backend::exportCanvasSize(int exportIndex) const {
+  const double landscapeAspect =
+      m_exportLandscapeSize.height() > 0
+          ? static_cast<double>(m_exportLandscapeSize.width()) /
+                static_cast<double>(m_exportLandscapeSize.height())
+          : 16.0 / 9.0;
+  const int height = std::max(2, m_player.videoHeight() & ~1);
+  const double targetAspect =
+      exportIndex == 0 ? landscapeAspect : (1.0 / landscapeAspect);
+  const int width =
+      std::max(2, static_cast<int>(std::llround(height * targetAspect)) & ~1);
+  return QSize(width, height);
+}
+bool Backend::writeExportSendCmdFile(const QString &cmdPath, int sourceWidth,
+                                     int sourceHeight, double fps,
+                                     qulonglong frameOffset,
+                                     qulonglong frameEnd,
+                                     QRect &initialCrop) const {
+  QSaveFile cmdFile(cmdPath);
+  if (!cmdFile.open(QIODevice::WriteOnly | QIODevice::Text))
+    return false;
 
-QString Backend::buildExportFilter(int width, int height, int sourceWidth,
-                                   int sourceHeight, int frameOffset) const {
-  QString xExpression = QStringLiteral("0");
-  QString yExpression = QStringLiteral("0");
-  QString widthExpression = QStringLiteral("1");
-  QString heightExpression = QStringLiteral("1");
+  auto pixelCropForFrame = [&](qulonglong frame) -> QRect {
+    QRectF norm(0.0, 0.0, 1.0, 1.0);
+    for (const Bar &bar : m_bars) {
+      if (frame >= bar.start && frame <= bar.end) {
+        norm = cropForBar(bar, frame);
+        break;
+      }
+    }
+    int cw = std::clamp(
+        static_cast<int>(std::llround(norm.width() * sourceWidth)) & ~1, 2,
+        sourceWidth);
+    int ch = std::clamp(
+        static_cast<int>(std::llround(norm.height() * sourceHeight)) & ~1, 2,
+        sourceHeight);
+    int cx = std::clamp(static_cast<int>(std::llround(norm.x() * sourceWidth)),
+                        0, sourceWidth - cw);
+    int cy = std::clamp(static_cast<int>(std::llround(norm.y() * sourceHeight)),
+                        0, sourceHeight - ch);
+    return QRect(cx, cy, cw, ch);
+  };
 
-  for (const Bar &bar : m_bars) {
-    const QString frame = frameOffset == 0
-                              ? QStringLiteral("N")
-                              : QStringLiteral("(N+%1)").arg(frameOffset);
-    const QString inBar = QStringLiteral("between(%1,%2,%3)")
-                              .arg(frame)
-                              .arg(bar.start)
-                              .arg(bar.end);
-    xExpression = QStringLiteral("if(%1,%2,%3)")
-                      .arg(inBar, cropExpression(bar, 0, frameOffset), xExpression);
-    yExpression = QStringLiteral("if(%1,%2,%3)")
-                      .arg(inBar, cropExpression(bar, 1, frameOffset), yExpression);
-    widthExpression = QStringLiteral("if(%1,%2,%3)")
-                          .arg(inBar, cropExpression(bar, 2, frameOffset), widthExpression);
-    heightExpression =
-        QStringLiteral("if(%1,%2,%3)")
-            .arg(inBar, cropExpression(bar, 3, frameOffset), heightExpression);
+  QRect lastCrop;
+  for (qulonglong f = frameOffset; f < frameEnd; ++f) {
+    const QRect cur = pixelCropForFrame(f);
+    if (f == frameOffset) {
+      initialCrop = cur;
+      lastCrop = cur;
+      continue;
+    }
+    if (cur == lastCrop)
+      continue;
+    lastCrop = cur;
+
+    const double relFrame = static_cast<double>(f - frameOffset);
+    const double t = std::max(0.0, (relFrame - 0.5) / fps);
+    const QString line =
+        QStringLiteral("%1 crop w %2, crop h %3, crop x %4, crop y %5;\n")
+            .arg(QLocale::c().toString(t, 'f', 6))
+            .arg(cur.width())
+            .arg(cur.height())
+            .arg(cur.x())
+            .arg(cur.y());
+    cmdFile.write(line.toUtf8());
   }
 
-  const QString aspect =
-      QStringLiteral("((%1)*%2/((%3)*%4))")
-          .arg(widthExpression)
-          .arg(sourceWidth)
-          .arg(heightExpression)
-          .arg(sourceHeight);
-  const QString outputAspect =
-      QStringLiteral("(%1/%2)").arg(width).arg(height);
-  const QString contentWidth =
-      QStringLiteral("if(gt(%1,%2),%3,%4*%1)")
-          .arg(aspect, outputAspect)
-          .arg(width)
-          .arg(height);
-  const QString contentHeight =
-      QStringLiteral("if(gt(%1,%2),%3/%1,%4)")
-          .arg(aspect, outputAspect)
-          .arg(width)
-          .arg(height);
-  const QString offsetX = QStringLiteral("((%1-%2)/2)").arg(width).arg(contentWidth);
-  const QString offsetY =
-      QStringLiteral("((%1-%2)/2)").arg(height).arg(contentHeight);
-  const QString sampleX =
-      QStringLiteral("((%1+((X-%2)/%3)*%4)*%5)")
-          .arg(xExpression, offsetX, contentWidth, widthExpression)
-          .arg(width);
-  const QString sampleY =
-      QStringLiteral("((%1+((Y-%2)/%3)*%4)*%5)")
-          .arg(yExpression, offsetY, contentHeight, heightExpression)
-          .arg(height);
-  const QString inside =
-      QStringLiteral("(between(X,%1,(%1+%2))*between(Y,%3,(%3+%4)))")
-          .arg(offsetX, contentWidth, offsetY, contentHeight);
-  const QString red =
-      QStringLiteral("if(%1,r(%2,%3),0)").arg(inside, sampleX, sampleY);
-  const QString green =
-      QStringLiteral("if(%1,g(%2,%3),0)").arg(inside, sampleX, sampleY);
-  const QString blue =
-      QStringLiteral("if(%1,b(%2,%3),0)").arg(inside, sampleX, sampleY);
+  return cmdFile.commit();
+}
 
-  return QStringLiteral(
-             "scale=%1:%2:flags=bilinear,format=gbrp,"
-             "geq=r='%3':g='%4':b='%5',format=yuv420p")
+QString Backend::buildExportFilter(int width, int height, double fps,
+                                   qulonglong frameOffset, qulonglong frameEnd,
+                                   const QString &cmdPath,
+                                   const QRect &initialCrop) const {
+  const QString trimPrefix =
+      QStringLiteral(
+          "[0:v]trim=start_frame=%1:end_frame=%2,setpts=PTS-STARTPTS")
+          .arg(frameOffset)
+          .arg(frameEnd);
+
+  if (cmdPath.isEmpty()) {
+    return QStringLiteral("%1,scale=%2:%3:force_original_aspect_ratio=decrease:"
+                          "flags=lanczos,"
+                          "pad=%2:%3:(ow-iw)/2:(oh-ih)/"
+                          "2:black,setsar=1,format=yuv420p[vout]")
+        .arg(trimPrefix)
+        .arg(width)
+        .arg(height);
+  }
+
+  QString escapedPath = cmdPath;
+  escapedPath.replace('\\', "\\\\");
+  escapedPath.replace('\'', "\\'");
+  escapedPath.replace(':', "\\:");
+  const QString scaleW =
+      QStringLiteral("if(gt(iw*%2,ih*%1),%1,max(2,trunc(iw*%2/ih/2)*2))")
+          .arg(width)
+          .arg(height);
+  const QString scaleH =
+      QStringLiteral("if(gt(iw*%2,ih*%1),max(2,trunc(ih*%1/iw/2)*2),%2)")
+          .arg(width)
+          .arg(height);
+
+  const QString fpsStr = QLocale::c().toString(fps, 'f', 6);
+  return QStringLiteral("%1,sendcmd=f='%2',crop=w=%3:h=%4:x=%5:y=%6,setsar=1,"
+                        "scale=w='%7':h='%8':flags=lanczos:eval=frame[fg];"
+                        "color=c=black:s=%9x%10:r=%11[bg];"
+                        "[bg][fg]overlay=(W-w)/2:(H-h)/"
+                        "2:eval=frame:shortest=1,setsar=1,format=yuv420p[vout]")
+      .arg(trimPrefix, escapedPath)
+      .arg(initialCrop.width())
+      .arg(initialCrop.height())
+      .arg(initialCrop.x())
+      .arg(initialCrop.y())
+      .arg(scaleW, scaleH)
       .arg(width)
       .arg(height)
-      .arg(red, green, blue);
+      .arg(fpsStr);
 }
 
 void Backend::exportVideos(const QUrl &folderUrl) {
@@ -817,7 +1345,8 @@ void Backend::exportVideos(const QUrl &folderUrl) {
     setStatus("An export is already running.");
     return;
   }
-  if (m_sourcePath.isEmpty() || m_frameCount == 0) {
+  if (m_sourcePath.isEmpty() || m_frameCount == 0 ||
+      m_player.frameRate() <= 0.0) {
     setStatus("Open a video before exporting.");
     return;
   }
@@ -850,20 +1379,19 @@ void Backend::exportVideos(const QUrl &folderUrl) {
 
   const QFileInfo source(m_sourcePath);
   const QString base = source.completeBaseName();
-  m_exportPaths = {
-      outputDirectory.filePath(base + "_width_more.mp4"),
-      outputDirectory.filePath(base + "_height_more.mp4")};
+  m_exportPaths = {outputDirectory.filePath(base + "_width_more.mp4"),
+                   outputDirectory.filePath(base + "_height_more.mp4")};
 
   m_exportLandscapeSize = QSize(landscapeWidth, landscapeHeight);
-  m_exportChunkFrames = std::max(
-      1, static_cast<int>(std::llround(m_player.frameRate() * 10.0)));
-  m_exportChunkCount =
-      static_cast<int>((m_frameCount + m_exportChunkFrames - 1) /
-                       m_exportChunkFrames);
+  m_exportChunkFrames =
+      std::max(1, static_cast<int>(std::llround(m_player.frameRate() * 10.0)));
+  m_exportChunkCount = static_cast<int>(
+      (m_frameCount + m_exportChunkFrames - 1) / m_exportChunkFrames);
   m_exportTotalChunks = m_exportChunkCount * 2;
   m_exportCompletedChunks = 0;
   m_exportIndex = 0;
   m_exportProgress = 0;
+  m_exportConcatenating = false;
   m_exportOutputBuffer.clear();
   m_exporting = true;
   emit exportProgressChanged();
@@ -874,21 +1402,19 @@ void Backend::startNextExport() {
   if (!m_exporting || m_exportIndex >= m_exportPaths.size())
     return;
 
-  int width = m_exportLandscapeSize.width();
-  int height = m_exportLandscapeSize.height();
-  if (m_exportIndex == 1)
-    std::swap(width, height);
-
-  const QString suffix =
-      m_exportIndex == 0 ? QStringLiteral("width_more")
-                         : QStringLiteral("height_more");
+  const QSize canvas = exportCanvasSize(m_exportIndex);
+  const int width = canvas.width();
+  const int height = canvas.height();
+  const QString suffix = m_exportIndex == 0 ? QStringLiteral("width_more")
+                                            : QStringLiteral("height_more");
   m_exportWorkDirectory =
       QFileInfo(m_exportPaths.at(m_exportIndex)).absolutePath() +
       QStringLiteral("/.%1_%2.resume")
           .arg(QFileInfo(m_sourcePath).completeBaseName(), suffix);
   QDir work(m_exportWorkDirectory);
   if (!work.exists() && !QDir().mkpath(m_exportWorkDirectory)) {
-    failExport(QString("Could not create resume folder: %1").arg(m_exportWorkDirectory));
+    failExport(QString("Could not create resume folder: %1")
+                   .arg(m_exportWorkDirectory));
     return;
   }
   m_exportManifestPath = work.filePath("manifest.json");
@@ -926,7 +1452,8 @@ void Backend::startNextExport() {
                      .arg(m_exportManifestPath));
       return;
     }
-    const QJsonDocument existing = QJsonDocument::fromJson(manifestFile.readAll());
+    const QJsonDocument existing =
+        QJsonDocument::fromJson(manifestFile.readAll());
     bool matches = existing.isObject();
     if (matches) {
       for (auto it = expected.constBegin(); it != expected.constEnd(); ++it) {
@@ -937,8 +1464,11 @@ void Backend::startNextExport() {
       }
     }
     if (!matches) {
-      failExport(QString("Resume data at %1 does not match this source, crop, or display. Use another export folder or remove that resume folder.")
-                     .arg(m_exportWorkDirectory));
+      failExport(
+          QString(
+              "Resume data at %1 does not match this source, crop, or display. "
+              "Use another export folder or remove that resume folder.")
+              .arg(m_exportWorkDirectory));
       return;
     }
   } else {
@@ -957,19 +1487,20 @@ void Backend::startNextExport() {
     if (completedManifest.value("completed").toBool()) {
       m_exportCompletedChunks += m_exportChunkCount;
       ++m_exportIndex;
-        if (m_exportIndex >= m_exportPaths.size()) {
-          m_exporting = false;
-          m_exportProgress = 100;
-          emit exportProgressChanged();
-          setStatus(QString("Both exports are already complete in %1.")
-                        .arg(QFileInfo(m_exportPaths.first()).absolutePath()));
-          return;
-        }
-        startNextExport();
+      if (m_exportIndex >= m_exportPaths.size()) {
+        m_exporting = false;
+        m_exportProgress = 100;
+        emit exportProgressChanged();
+        setStatus(QString("Both exports are already complete in %1.")
+                      .arg(QFileInfo(m_exportPaths.first()).absolutePath()));
         return;
+      }
+      startNextExport();
+      return;
     }
-    failExport(QString("Output already exists without a completed resume record: %1")
-                   .arg(m_exportPaths.at(m_exportIndex)));
+    failExport(
+        QString("Output already exists without a completed resume record: %1")
+            .arg(m_exportPaths.at(m_exportIndex)));
     return;
   }
 
@@ -1001,39 +1532,58 @@ void Backend::startNextExportChunk() {
     return;
   }
 
-  m_exportFrameOffset = m_exportChunkIndex * m_exportChunkFrames;
-  m_exportFrameEnd =
-      std::min<qulonglong>(m_frameCount, m_exportFrameOffset +
-                                              m_exportChunkFrames);
-  const int frameCount = m_exportFrameEnd - m_exportFrameOffset;
+  m_exportOutputBuffer.clear();
+  m_exportFrameOffset = static_cast<qulonglong>(m_exportChunkIndex) *
+                        static_cast<qulonglong>(m_exportChunkFrames);
+  m_exportFrameEnd = std::min<qulonglong>(
+      m_frameCount, m_exportFrameOffset + m_exportChunkFrames);
+  const qulonglong frameCount = m_exportFrameEnd - m_exportFrameOffset;
   const double fps = m_player.frameRate();
-  const double startSeconds = m_exportFrameOffset / fps;
-  const double duration = frameCount / fps;
+  const double startSeconds = static_cast<double>(m_exportFrameOffset) / fps;
+  const double duration = static_cast<double>(frameCount) / fps;
   const QString suffix = m_exportIndex == 0 ? "width_more" : "height_more";
-  int width = m_exportLandscapeSize.width();
-  int height = m_exportLandscapeSize.height();
-  if (m_exportIndex == 1)
-    std::swap(width, height);
+  const QSize canvas = exportCanvasSize(m_exportIndex);
+  const int width = canvas.width();
+  const int height = canvas.height();
   const QString partialPath =
       QDir(m_exportWorkDirectory)
           .filePath(QString("chunk_%1.part.mp4")
                         .arg(m_exportChunkIndex, 6, 10, QLatin1Char('0')));
-  const QString videoFilter =
-      QString("trim=start_frame=%1:end_frame=%2,setpts=PTS-STARTPTS,%3")
-          .arg(m_exportFrameOffset)
-          .arg(m_exportFrameEnd)
-          .arg(buildExportFilter(width, height, m_player.videoWidth(),
-                                 m_player.videoHeight(),
-                                 m_exportFrameOffset));
+  bool hasActiveBar = false;
+  for (const Bar &bar : m_bars) {
+    if (bar.start < m_exportFrameEnd && bar.end >= m_exportFrameOffset) {
+      hasActiveBar = true;
+      break;
+    }
+  }
+
+  QString cmdPath;
+  QRect initialCrop;
+  if (hasActiveBar) {
+    cmdPath =
+        QDir(m_exportWorkDirectory)
+            .filePath(QString("chunk_%1.cmd")
+                          .arg(m_exportChunkIndex, 6, 10, QLatin1Char('0')));
+    if (!writeExportSendCmdFile(
+            cmdPath, m_player.videoWidth(), m_player.videoHeight(), fps,
+            m_exportFrameOffset, m_exportFrameEnd, initialCrop)) {
+      failExport("Could not write per-frame crop command file.");
+      return;
+    }
+  }
+
+  const QString filterGraph =
+      buildExportFilter(width, height, fps, m_exportFrameOffset,
+                        m_exportFrameEnd, cmdPath, initialCrop);
   setStatus(QString("Rendering %1, segment %2 of %3 (%4 of 2 formats)...")
                 .arg(suffix)
                 .arg(m_exportChunkIndex + 1)
                 .arg(m_exportChunkCount)
                 .arg(m_exportIndex + 1));
 
-  QStringList arguments{"-hide_banner", "-nostdin", "-loglevel", "error",
-                        "-progress", "pipe:1", "-i", m_sourcePath, "-vf",
-                        videoFilter};
+  QStringList arguments{
+      "-hide_banner", "-nostdin", "-loglevel",  "error",           "-progress",
+      "pipe:1",       "-i",       m_sourcePath, "-filter_complex", filterGraph};
   if (m_player.hasAudio()) {
     const QString audioFilter =
         QString("atrim=start=%1:duration=%2,asetpts=PTS-STARTPTS")
@@ -1041,10 +1591,11 @@ void Backend::startNextExportChunk() {
                  QLocale::c().toString(duration, 'f', 9));
     arguments << "-af" << audioFilter;
   }
-  arguments << "-map" << "0:v:0" << "-map" << "0:a?"
-            << "-c:v" << "libx264" << "-preset" << "medium" << "-crf"
-            << "18" << "-pix_fmt" << "yuv420p" << "-c:a" << "aac" << "-b:a"
-            << "192k" << "-movflags" << "+faststart" << "-y" << partialPath;
+  arguments << "-map" << "[vout]" << "-map" << "0:a?"
+            << "-c:v" << "h264_nvenc" << "-preset" << "p4" << "-rc" << "vbr"
+            << "-cq" << "19" << "-b:v" << "0" << "-pix_fmt" << "yuv420p"
+            << "-c:a" << "aac" << "-b:a" << "192k" << "-movflags"
+            << "+faststart" << "-y" << partialPath;
   m_exportManifest.insert("activeFormat", suffix);
   writeExportManifest();
   if (!m_exporting)
@@ -1072,18 +1623,18 @@ void Backend::startExportConcatenation() {
     return;
   }
 
+  m_exportOutputBuffer.clear();
   m_exportConcatenating = true;
   const QString stagedOutput =
       QDir(m_exportWorkDirectory).filePath("final.part.mp4");
   setStatus(QString("Joining saved segments for %1...")
                 .arg(QFileInfo(m_exportPaths.at(m_exportIndex)).fileName()));
-  const QString listPath =
-      QDir(m_exportWorkDirectory).filePath("concat.txt");
+  const QString listPath = QDir(m_exportWorkDirectory).filePath("concat.txt");
   m_exportProcess.setProgram(QStringLiteral("ffmpeg"));
-  m_exportProcess.setArguments(
-      {"-hide_banner", "-nostdin", "-loglevel", "error", "-progress",
-       "pipe:1", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy",
-       "-movflags", "+faststart", "-y", stagedOutput});
+  m_exportProcess.setArguments({"-hide_banner", "-nostdin", "-loglevel",
+                                "error", "-progress", "pipe:1", "-f", "concat",
+                                "-safe", "0", "-i", listPath, "-c", "copy",
+                                "-movflags", "+faststart", "-y", stagedOutput});
   m_exportProcess.start();
 }
 
@@ -1093,12 +1644,14 @@ void Backend::finishExportProcess(int exitCode,
     return;
   if (exitStatus != QProcess::NormalExit || exitCode != 0) {
     const QString details =
-        QString::fromLocal8Bit(m_exportProcess.readAllStandardError()).trimmed();
-    failExport(details.isEmpty()
-                   ? QString("FFmpeg export failed (%1). Resume data is preserved.")
-                         .arg(exitCode)
-                   : QString("FFmpeg export failed: %1. Resume data is preserved.")
-                         .arg(details));
+        QString::fromLocal8Bit(m_exportProcess.readAllStandardError())
+            .trimmed();
+    failExport(
+        details.isEmpty()
+            ? QString("FFmpeg export failed (%1). Resume data is preserved.")
+                  .arg(exitCode)
+            : QString("FFmpeg export failed: %1. Resume data is preserved.")
+                  .arg(details));
     return;
   }
 
@@ -1106,15 +1659,15 @@ void Backend::finishExportProcess(int exitCode,
     m_exportConcatenating = false;
     const QString stagedOutput =
         QDir(m_exportWorkDirectory).filePath("final.part.mp4");
-    m_exportManifest.insert("completed", true);
-    writeExportManifest();
-    if (!m_exporting)
-      return;
     if (!QFile::rename(stagedOutput, m_exportPaths.at(m_exportIndex))) {
       failExport(QString("Could not finalize export file: %1")
                      .arg(m_exportPaths.at(m_exportIndex)));
       return;
     }
+    m_exportManifest.insert("completed", true);
+    writeExportManifest();
+    if (!m_exporting)
+      return;
     ++m_exportIndex;
     if (m_exportIndex < m_exportPaths.size()) {
       startNextExport();
@@ -1133,9 +1686,10 @@ void Backend::finishExportProcess(int exitCode,
           .filePath(QString("chunk_%1.part.mp4")
                         .arg(m_exportChunkIndex, 6, 10, QLatin1Char('0')));
   const QString finalChunk = exportChunkPath(m_exportChunkIndex);
-  if (!QFileInfo::exists(partialPath) ||
-      QFileInfo(partialPath).size() == 0 || !QFile::rename(partialPath, finalChunk)) {
-    failExport("FFmpeg did not produce a valid segment. Resume data is preserved.");
+  if (!QFileInfo::exists(partialPath) || QFileInfo(partialPath).size() == 0 ||
+      !QFile::rename(partialPath, finalChunk)) {
+    failExport(
+        "FFmpeg did not produce a valid segment. Resume data is preserved.");
     return;
   }
   ++m_exportChunkIndex;
@@ -1152,20 +1706,22 @@ void Backend::finishExportProcess(int exitCode,
 void Backend::writeExportManifest() {
   QSaveFile file(m_exportManifestPath);
   if (!file.open(QIODevice::WriteOnly)) {
-    failExport(QString("Could not write resume manifest: %1")
-                   .arg(file.errorString()));
+    failExport(
+        QString("Could not write resume manifest: %1").arg(file.errorString()));
     return;
   }
   if (file.write(QJsonDocument(m_exportManifest).toJson()) < 0 ||
       !file.commit()) {
-    failExport(QString("Could not save resume manifest: %1")
-                   .arg(file.errorString()));
+    failExport(
+        QString("Could not save resume manifest: %1").arg(file.errorString()));
   }
 }
 
 void Backend::failExport(const QString &message) {
   if (m_exportProcess.state() != QProcess::NotRunning)
     m_exportProcess.kill();
+  m_exportConcatenating = false;
+  m_exportOutputBuffer.clear();
   m_exporting = false;
   emit exportProgressChanged();
   setStatus(message);

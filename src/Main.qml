@@ -17,11 +17,37 @@ ApplicationWindow {
     property bool frameKeyMode: true
     property bool timelineFocus: false
     property string countBuffer: ""
+    property int frameSelectorFrame: 0
 
     Timer {
         id: countResetTimer
         interval: 1800
         onTriggered: windowRoot.countBuffer = ""
+    }
+
+    function openFrameSelector() {
+        if (backend.frameCount === 0)
+            return;
+        frameSelectorFrame = backend.currentFrame;
+        frameSelector.open();
+        backend.requestFramePreview(frameSelectorFrame);
+        frameList.positionViewAtIndex(frameSelectorFrame, ListView.Contain);
+        frameList.forceActiveFocus();
+    }
+
+    function moveFrameSelector(delta) {
+        if (backend.frameCount === 0)
+            return;
+        frameSelectorFrame = Math.max(0, Math.min(backend.frameCount - 1,
+                                                  frameSelectorFrame + delta));
+        frameList.positionViewAtIndex(frameSelectorFrame, ListView.Contain);
+        backend.requestFramePreview(frameSelectorFrame);
+    }
+
+    function seekToSelectedFrame() {
+        backend.seekToFrame(frameSelectorFrame);
+        frameSelector.close();
+        videoRenderer.requestFrameUpdate();
     }
 
     function pushDigit(digit) {
@@ -44,6 +70,10 @@ ApplicationWindow {
     }
 
     function handleHorizontal(direction, modifiers) {
+        if (frameSelector.opened) {
+            moveFrameSelector(direction);
+            return;
+        }
         const shift = (modifiers & Qt.ShiftModifier) !== 0;
         const control = (modifiers & Qt.ControlModifier) !== 0;
         const hasPrefix = countBuffer.length > 0;
@@ -75,6 +105,10 @@ ApplicationWindow {
     }
 
     function handleVertical(direction, modifiers) {
+        if (frameSelector.opened) {
+            moveFrameSelector(direction);
+            return;
+        }
         if (timelineFocus)
             return;
         const shift = (modifiers & Qt.ShiftModifier) !== 0;
@@ -142,6 +176,11 @@ ApplicationWindow {
         if (backend.frameCount > 0)
             backend.seekToFrame(frame);
     } }
+    Shortcut { sequence: "Ctrl+f"; onActivated: windowRoot.openFrameSelector() }
+    Shortcut { sequence: "+"; onActivated: if (!frameSelector.opened) backend.addCropKeyframeAtCurrentFrame() }
+    Shortcut { sequence: "-"; onActivated: if (!frameSelector.opened) backend.removeCropKeyframeAtCurrentFrame() }
+    Shortcut { sequence: "Return"; onActivated: if (frameSelector.opened) windowRoot.seekToSelectedFrame() }
+    Shortcut { sequence: "Enter"; onActivated: if (frameSelector.opened) windowRoot.seekToSelectedFrame() }
     Shortcut { sequence: "h"; onActivated: windowRoot.handleHorizontal(-1, 0) }
     Shortcut { sequence: "l"; onActivated: windowRoot.handleHorizontal(1, 0) }
     Shortcut { sequence: "Shift+h"; onActivated: windowRoot.handleHorizontal(-1, Qt.ShiftModifier) }
@@ -222,7 +261,7 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
-                text: "General\n0-9 then g  seek to frame number\n0-9 then h/l  move by that many frames in frame mode\ns  switch frame/player key consume\nCtrl+B  focus timeline\n`  toggle this legend\nSpace  play / pause\n\nFrame key consume\nH/J/K/L  move crop 1 px\nShift+H/J/K/L  move crop 10 px\nCtrl+H/J/K/L  select crop edge\nCtrl+S  split bar at playhead\nI  start bar; E  finish bar\n, / .  previous / next frame\nShift+, / .  previous / next crop key\n\nPlayer key consume\nH/L  seek 1 second\nShift+H/L  seek 5 seconds\nCtrl+H/L  seek 10 seconds\n\nTimeline focus\nH/L  select previous / next bar\nShift+H/L  extend contiguous selection\nM  mark / unmark selected bars\nCtrl+I  invert selected marks (all if none selected)\nCtrl+S  join two adjacent bars\n\nO  loop current bar; Shift+O  loop marked sequence."
+                text: "General\n0-9 then g  seek to frame number\n0-9 then h/l  move by that many frames in frame mode\ns  switch frame/player key consume\nCtrl+B  focus timeline\nCtrl+F  browse frames\n`  shortcut legend\nSpace  play / pause\n\nFrame key consume\nH/J/K/L  move crop 1 px\nShift+H/J/K/L  move crop 10 px\nCtrl+H/J/K/L  select crop edge\n+ / -  mark / unmark crop keyframe\nCtrl+S  split bar at playhead\nI  start bar; E  finish bar\n, / .  previous / next frame\nShift+, / .  previous / next crop key\n\nPlayer key consume\nH/L  seek 1 second\nShift+H/L  seek 5 seconds\nCtrl+H/L  seek 10 seconds\n\nTimeline focus\nH/L  select previous / next bar\nShift+H/L  extend contiguous selection\nM  mark / unmark selected bars\nCtrl+I  invert selected marks (all if none selected)\nCtrl+S  join two adjacent bars\n\nO  loop current bar; Shift+O  loop marked sequence."
                 color: "#b1bdcd"
                 wrapMode: Text.Wrap
                 font.pixelSize: 13
@@ -232,6 +271,138 @@ ApplicationWindow {
                 Layout.alignment: Qt.AlignRight
                 text: "Close"
                 onClicked: shortcutLegend.close()
+            }
+        }
+    }
+
+    Popup {
+        id: frameSelector
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(windowRoot.width * 0.9, 1180)
+        height: Math.min(windowRoot.height * 0.86, 760)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle {
+            radius: 10
+            color: "#171c25"
+            border.color: "#8e79d8"
+            border.width: 2
+        }
+        contentItem: ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 18
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: "FRAME SELECTOR"
+                    color: "#f0e9ff"
+                    font.bold: true
+                    font.pixelSize: 17
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: "j/k or h/l browse   ·   Enter seeks   ·   Esc closes"
+                    color: "#b1a3e6"
+                    font.pixelSize: 12
+                }
+                Label {
+                    text: backend.frameRate > 0
+                          ? "%1 ms".arg(Math.round(frameSelectorFrame / backend.frameRate * 1000))
+                          : ""
+                    color: "#ffcf70"
+                    font.bold: true
+                    font.pixelSize: 14
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 14
+
+                Rectangle {
+                    Layout.preferredWidth: 250
+                    Layout.fillHeight: true
+                    radius: 6
+                    color: "#10141b"
+                    border.color: "#343b49"
+
+                    ListView {
+                        id: frameList
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        clip: true
+                        model: backend.frameCount
+                        currentIndex: frameSelectorFrame
+                        delegate: Rectangle {
+                            required property int index
+                            width: frameList.width
+                            height: 34
+                            radius: 4
+                            color: index === frameSelectorFrame ? "#634e9c" : "transparent"
+                            border.color: index === frameSelectorFrame ? "#c4adff" : "transparent"
+                            Label {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                verticalAlignment: Text.AlignVCenter
+                                text: backend.frameRate > 0
+                                      ? "%1 ms".arg(Math.round(index / backend.frameRate * 1000))
+                                      : "Frame %1".arg(index)
+                                color: index === frameSelectorFrame ? "white" : "#b1bdcd"
+                                font.bold: index === frameSelectorFrame
+                                font.pixelSize: 12
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: {
+                                    frameSelectorFrame = index;
+                                    frameList.forceActiveFocus();
+                                    backend.requestFramePreview(index);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    radius: 6
+                    color: "#0d1117"
+                    border.color: "#343b49"
+
+                    Image {
+                        id: framePreviewImage
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        source: backend.previewImageUrl
+                        fillMode: Image.PreserveAspectFit
+                        cache: false
+                        asynchronous: true
+                    }
+                    Label {
+                        anchors.centerIn: parent
+                        visible: framePreviewImage.status !== Image.Ready
+                        text: framePreviewImage.status === Image.Error
+                              ? "Frame preview unavailable"
+                              : "Extracting frame preview…"
+                        color: "#8f99a9"
+                    }
+                    Label {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 12
+                        text: backend.previewImageUrl.toString().length > 0
+                              ? "Frame %1  ·  %2 ms".arg(backend.previewFrame)
+                                    .arg(Math.round(backend.previewFrame / backend.frameRate * 1000))
+                              : ""
+                        color: "#f5d485"
+                        font.bold: true
+                    }
+                }
             }
         }
     }
@@ -274,6 +445,7 @@ ApplicationWindow {
                         id: cropper
                         anchors.fill: parent
                         hasKeyframe: backend.currentHasKeyframe
+                        outlineColor: frameKeyMode ? "#53c7ef" : "#f4f6fb"
                         property bool applyingBackendCrop: false
                         function applyBackendCrop() {
                             applyingBackendCrop = true;
@@ -298,6 +470,7 @@ ApplicationWindow {
                     Connections {
                         target: backend
                         function onCurrentCropChanged() { cropper.applyBackendCrop(); }
+                        function onCurrentFrameChanged() { videoRenderer.requestFrameUpdate(); }
                     }
                     Component.onCompleted: cropper.applyBackendCrop()
                 }
@@ -384,7 +557,7 @@ ApplicationWindow {
                                              / Math.max(1, barDelegate.modelData.end
                                                         - barDelegate.modelData.start)
                                              * parent.width : 0
-                                        color: "#e7f6ff"
+                                        color: "#ffd34e"
                                     }
                                 }
 
