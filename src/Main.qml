@@ -18,6 +18,10 @@ ApplicationWindow {
     property bool timelineFocus: false
     property string countBuffer: ""
     property int frameSelectorFrame: 0
+    property int frameSelectorIndex: 0
+    property string exportUnit: "px"
+    property double pendingExportWidth: backend.defaultScreenWidthPx
+    property double pendingExportHeight: backend.defaultScreenHeightPx
 
     Timer {
         id: countResetTimer
@@ -25,27 +29,43 @@ ApplicationWindow {
         onTriggered: windowRoot.countBuffer = ""
     }
 
-    function openFrameSelector() {
-        if (backend.frameCount === 0)
+function openFrameSelector() {
+        const frames = backend.keyframeFrames;
+        if (frames.length === 0) {
+            backend.setStatus("No marked keyframes to browse.");
             return;
-        frameSelectorFrame = backend.currentFrame;
+        }
+        let bestIndex = 0;
+        let bestDist = Math.abs(frames[0] - backend.currentFrame);
+        for (let i = 1; i < frames.length; ++i) {
+            const d = Math.abs(frames[i] - backend.currentFrame);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIndex = i;
+            }
+        }
+        frameSelectorIndex = bestIndex;
         frameSelector.open();
-        backend.requestFramePreview(frameSelectorFrame);
-        frameList.positionViewAtIndex(frameSelectorFrame, ListView.Contain);
+        backend.requestFramePreview(frames[frameSelectorIndex]);
+        frameList.positionViewAtIndex(frameSelectorIndex, ListView.Contain);
         frameList.forceActiveFocus();
     }
 
     function moveFrameSelector(delta) {
-        if (backend.frameCount === 0)
+        const frames = backend.keyframeFrames;
+        if (frames.length === 0)
             return;
-        frameSelectorFrame = Math.max(0, Math.min(backend.frameCount - 1,
-                                                  frameSelectorFrame + delta));
-        frameList.positionViewAtIndex(frameSelectorFrame, ListView.Contain);
-        backend.requestFramePreview(frameSelectorFrame);
+        frameSelectorIndex = Math.max(0, Math.min(frames.length - 1,
+                                                  frameSelectorIndex + delta));
+        frameList.positionViewAtIndex(frameSelectorIndex, ListView.Contain);
+        backend.requestFramePreview(frames[frameSelectorIndex]);
     }
 
     function seekToSelectedFrame() {
-        backend.seekToFrame(frameSelectorFrame);
+        const frames = backend.keyframeFrames;
+        if (frameSelectorIndex < 0 || frameSelectorIndex >= frames.length)
+            return;
+        backend.seekToFrame(frames[frameSelectorIndex]);
         frameSelector.close();
         videoRenderer.requestFrameUpdate();
     }
@@ -105,6 +125,11 @@ ApplicationWindow {
     }
 
     function handleVertical(direction, modifiers) {
+        if (shortcutLegend.opened) {
+            const maxY = Math.max(0, shortcutFlickable.contentHeight - shortcutFlickable.height);
+            shortcutFlickable.contentY = Math.max(0, Math.min(maxY, shortcutFlickable.contentY + direction * 36));
+            return;
+        }
         if (frameSelector.opened) {
             moveFrameSelector(direction);
             return;
@@ -179,6 +204,10 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+f"; onActivated: windowRoot.openFrameSelector() }
     Shortcut { sequence: "+"; onActivated: if (!frameSelector.opened) backend.addCropKeyframeAtCurrentFrame() }
     Shortcut { sequence: "-"; onActivated: if (!frameSelector.opened) backend.removeCropKeyframeAtCurrentFrame() }
+    Shortcut {
+        sequences: ["Ctrl+_", "Ctrl+Shift+-"]
+        onActivated: if (!frameSelector.opened) backend.hardRemoveCropKeyframeAtCurrentFrame()
+    }
     Shortcut { sequence: "Return"; onActivated: if (frameSelector.opened) windowRoot.seekToSelectedFrame() }
     Shortcut { sequence: "Enter"; onActivated: if (frameSelector.opened) windowRoot.seekToSelectedFrame() }
     Shortcut { sequence: "h"; onActivated: windowRoot.handleHorizontal(-1, 0) }
@@ -217,7 +246,10 @@ ApplicationWindow {
         else if (frameKeyMode)
             backend.splitBarAtCurrentFrame();
     } }
-    Shortcut { sequence: "QuoteLeft"; onActivated: shortcutLegend.open() }
+    Shortcut {
+            sequences: ["`", "'"]
+            onActivated: shortcutLegend.opened ? shortcutLegend.close() : shortcutLegend.open()
+    }
 
     FileDialog {
         id: openDialog
@@ -226,10 +258,30 @@ ApplicationWindow {
         onAccepted: backend.openVideo(selectedFile)
     }
 
-    FolderDialog {
+    FileDialog {
+        id: saveSessionDialog
+        title: "Save Session Manifest"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: ["Session manifests (*.json)", "All files (*)"]
+        onAccepted: backend.saveSession(selectedFile)
+    }
+
+    FileDialog {
+        id: loadSessionDialog
+        title: "Load Session Manifest"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Session manifests (*.json)", "All files (*)"]
+        onAccepted: backend.loadSession(selectedFile)
+    }
+
+FolderDialog {
         id: exportFolderDialog
         title: "Choose an export folder"
-        onAccepted: backend.exportVideos(selectedFolder)
+        onAccepted: backend.exportVideos(selectedFolder,
+                                         windowRoot.pendingExportWidth,
+                                         windowRoot.pendingExportHeight,
+                                         windowRoot.exportUnit)
     }
 
     Backend {
@@ -259,18 +311,143 @@ ApplicationWindow {
                 font.bold: true
                 font.pixelSize: 18
             }
-            Label {
+    Flickable {
+                id: shortcutFlickable
                 Layout.fillWidth: true
-                text: "General\n0-9 then g  seek to frame number\n0-9 then h/l  move by that many frames in frame mode\ns  switch frame/player key consume\nCtrl+B  focus timeline\nCtrl+F  browse frames\n`  shortcut legend\nSpace  play / pause\n\nFrame key consume\nH/J/K/L  move crop 1 px\nShift+H/J/K/L  move crop 10 px\nCtrl+H/J/K/L  select crop edge\n+ / -  mark / unmark crop keyframe\nCtrl+S  split bar at playhead\nI  start bar; E  finish bar\n, / .  previous / next frame\nShift+, / .  previous / next crop key\n\nPlayer key consume\nH/L  seek 1 second\nShift+H/L  seek 5 seconds\nCtrl+H/L  seek 10 seconds\n\nTimeline focus\nH/L  select previous / next bar\nShift+H/L  extend contiguous selection\nM  mark / unmark selected bars\nCtrl+I  invert selected marks (all if none selected)\nCtrl+S  join two adjacent bars\n\nO  loop current bar; Shift+O  loop marked sequence."
-                color: "#b1bdcd"
-                wrapMode: Text.Wrap
-                font.pixelSize: 13
-            }
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: width
+                contentHeight: shortcutBodyLabel.implicitHeight
+                Label {
+                    id: shortcutBodyLabel
+                    width: shortcutFlickable.width
+                    text: "General\n0-9 then g  seek to frame number\n0-9 then h/l  move by that many frames in frame mode\ns  switch frame/player key consume\nCtrl+B  focus timeline\nCtrl+F  browse marked keyframes\n` or '  shortcut legend (j/k scroll)\nSpace  play / pause\n\nFrame key consume\nH/J/K/L  move crop 1 px\nShift+H/J/K/L  move crop 10 px\nCtrl+H/J/K/L  select crop edge\n+  mark crop keyframe\n-  remove keyframe (pending or last in bar)\nCtrl+Shift+-  hard delete any keyframe\nCtrl+S  split bar at playhead\nI  start bar; E  finish bar\n, / .  previous / next frame\nShift+, / .  previous / next crop key\n\nPlayer key consume\nH/L  seek 1 second\nShift+H/L  seek 5 seconds\nCtrl+H/L  seek 10 seconds\n\nTimeline focus\nH/L  select previous / next bar\nShift+H/L  extend contiguous selection\nM  mark / unmark selected bars\nCtrl+I  invert selected marks (all if none selected)\nCtrl+S  join two adjacent bars\n\nO  loop current bar; Shift+O  loop marked sequence."
+                    color: "#b1bdcd"
+                    wrapMode: Text.Wrap
+                    font.pixelSize: 13
+                }
+            }            
             Item { Layout.fillHeight: true }
             Button {
                 Layout.alignment: Qt.AlignRight
                 text: "Close"
                 onClicked: shortcutLegend.close()
+            }
+        }
+    }
+
+    Popup {
+        id: exportDimensionsPopup
+        anchors.centerIn: Overlay.overlay
+        width: 380
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {
+            radius: 10
+            color: "#20242c"
+            border.color: "#53b9e8"
+        }
+        onOpened: {
+            exportWidthField.text = exportUnit === "px"
+                ? String(backend.defaultScreenWidthPx)
+                : backend.defaultScreenWidthCm.toFixed(1);
+            exportHeightField.text = exportUnit === "px"
+                ? String(backend.defaultScreenHeightPx)
+                : backend.defaultScreenHeightCm.toFixed(1);
+            exportWidthField.forceActiveFocus();
+        }
+        contentItem: ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 20
+            spacing: 12
+
+            Label {
+                text: "TARGET SCREEN DIMENSIONS"
+                color: "#e5ebf4"
+                font.bold: true
+                font.pixelSize: 16
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Button {
+                    Layout.fillWidth: true
+                    text: "Pixels (px)"
+                    checkable: true
+                    checked: windowRoot.exportUnit === "px"
+                    onClicked: {
+                        windowRoot.exportUnit = "px";
+                        exportWidthField.text = String(backend.defaultScreenWidthPx);
+                        exportHeightField.text = String(backend.defaultScreenHeightPx);
+                    }
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: "Centimeters (cm)"
+                    checkable: true
+                    checked: windowRoot.exportUnit === "cm"
+                    onClicked: {
+                        windowRoot.exportUnit = "cm";
+                        exportWidthField.text = backend.defaultScreenWidthCm.toFixed(1);
+                        exportHeightField.text = backend.defaultScreenHeightCm.toFixed(1);
+                    }
+                }
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                rowSpacing: 8
+                columnSpacing: 10
+
+                Label {
+                    text: "Width (" + windowRoot.exportUnit + ")"
+                    color: "#b1bdcd"
+                }
+                TextField {
+                    id: exportWidthField
+                    Layout.fillWidth: true
+                    validator: DoubleValidator { bottom: 0.1 }
+                    selectByMouse: true
+                }
+
+                Label {
+                    text: "Height (" + windowRoot.exportUnit + ")"
+                    color: "#b1bdcd"
+                }
+                TextField {
+                    id: exportHeightField
+                    Layout.fillWidth: true
+                    validator: DoubleValidator { bottom: 0.1 }
+                    selectByMouse: true
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: "Cancel"
+                    onClicked: exportDimensionsPopup.close()
+                }
+                Button {
+                    text: "Choose folder..."
+                    highlighted: true
+                    onClicked: {
+                        const w = Number(exportWidthField.text);
+                        const h = Number(exportHeightField.text);
+                        if (!(w > 0) || !(h > 0)) {
+                            backend.setStatus("Enter positive width and height values.");
+                            return;
+                        }
+                        windowRoot.pendingExportWidth = w;
+                        windowRoot.pendingExportHeight = h;
+                        exportDimensionsPopup.close();
+                        exportFolderDialog.open();
+                    }
+                }
             }
         }
     }
@@ -308,9 +485,11 @@ ApplicationWindow {
                     color: "#b1a3e6"
                     font.pixelSize: 12
                 }
-                Label {
-                    text: backend.frameRate > 0
-                          ? "%1 ms".arg(Math.round(frameSelectorFrame / backend.frameRate * 1000))
+            Label {
+                    text: backend.frameRate > 0 && frameSelectorIndex < backend.keyframeFrames.length
+                          ? "Frame %1  ·  %2 ms"
+                                .arg(backend.keyframeFrames[frameSelectorIndex])
+                                .arg(Math.round(backend.keyframeFrames[frameSelectorIndex] / backend.frameRate * 1000))
                           : ""
                     color: "#ffcf70"
                     font.bold: true
@@ -330,41 +509,43 @@ ApplicationWindow {
                     color: "#10141b"
                     border.color: "#343b49"
 
-                    ListView {
+ListView {
                         id: frameList
                         anchors.fill: parent
                         anchors.margins: 6
                         clip: true
-                        model: backend.frameCount
-                        currentIndex: frameSelectorFrame
+                        model: backend.keyframeFrames
+                        currentIndex: frameSelectorIndex
                         delegate: Rectangle {
                             required property int index
+                            required property var modelData
                             width: frameList.width
                             height: 34
                             radius: 4
-                            color: index === frameSelectorFrame ? "#634e9c" : "transparent"
-                            border.color: index === frameSelectorFrame ? "#c4adff" : "transparent"
+                            color: index === frameSelectorIndex ? "#634e9c" : "transparent"
+                            border.color: index === frameSelectorIndex ? "#c4adff" : "transparent"
                             Label {
                                 anchors.fill: parent
                                 anchors.leftMargin: 10
                                 verticalAlignment: Text.AlignVCenter
                                 text: backend.frameRate > 0
-                                      ? "%1 ms".arg(Math.round(index / backend.frameRate * 1000))
-                                      : "Frame %1".arg(index)
-                                color: index === frameSelectorFrame ? "white" : "#b1bdcd"
-                                font.bold: index === frameSelectorFrame
+                                      ? "F%1  ·  %2 ms".arg(modelData)
+                                            .arg(Math.round(modelData / backend.frameRate * 1000))
+                                      : "Frame %1".arg(modelData)
+                                color: index === frameSelectorIndex ? "white" : "#b1bdcd"
+                                font.bold: index === frameSelectorIndex
                                 font.pixelSize: 12
                             }
                             MouseArea {
                                 anchors.fill: parent
                                 onClicked: {
-                                    frameSelectorFrame = index;
+                                    frameSelectorIndex = index;
                                     frameList.forceActiveFocus();
-                                    backend.requestFramePreview(index);
+                                    backend.requestFramePreview(modelData);
                                 }
                             }
                         }
-                    }
+                    }                
                 }
 
                 Rectangle {
@@ -515,7 +696,7 @@ ApplicationWindow {
                         }
                     }
 
-                    Item {
+Item {
                         id: timelineTrack
                         Layout.fillWidth: true
                         Layout.preferredHeight: 38
@@ -554,9 +735,8 @@ ApplicationWindow {
                                         y: 4
                                         x: parent.width > 0
                                            ? (modelData - barDelegate.modelData.start)
-                                             / Math.max(1, barDelegate.modelData.end
-                                                        - barDelegate.modelData.start)
-                                             * parent.width : 0
+                                             / Math.max(1, barDelegate.modelData.end - barDelegate.modelData.start)
+                                             * Math.max(0, parent.width - width) : 0
                                         color: "#ffd34e"
                                     }
                                 }
@@ -586,9 +766,12 @@ ApplicationWindow {
                         MouseArea {
                             anchors.fill: parent
                             enabled: backend.frameCount > 0
+                            function frameAtX(mx) {
+                                const ratio = Math.max(0, Math.min(1, mx / Math.max(1, width)));
+                                return Math.round(ratio * (backend.frameCount - 1));
+                            }
                             onClicked: mouse => {
-                                const frame = Math.round(mouse.x / width
-                                                         * (backend.frameCount - 1));
+                                const frame = frameAtX(mouse.x);
                                 const bars = backend.timelineBars;
                                 for (let i = 0; i < bars.length; ++i) {
                                     if (frame >= bars[i].start && frame <= bars[i].end) {
@@ -603,8 +786,7 @@ ApplicationWindow {
                             }
                             onPositionChanged: mouse => {
                                 if (pressed)
-                                    backend.seekToFrame(Math.round(mouse.x / width
-                                                                  * (backend.frameCount - 1)));
+                                    backend.seekToFrame(frameAtX(mouse.x));
                             }
                         }
                     }
@@ -698,7 +880,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     text: "Export both display formats"
                     enabled: backend.frameCount > 0 && !backend.exporting
-                    onClicked: exportFolderDialog.open()
+                    onClicked: exportDimensionsPopup.open()
                 }
                 Label {
                     Layout.fillWidth: true
@@ -712,11 +894,21 @@ ApplicationWindow {
                     text: timelineFocus ? "Leave timeline   Ctrl+B" : "Focus timeline   Ctrl+B"
                     onClicked: timelineFocus = !timelineFocus
                 }
-                Button {
+                RowLayout {
                     Layout.fillWidth: true
-                    text: "Play / Pause   Space"
-                    enabled: backend.frameCount > 0
-                    onClicked: backend.togglePause()
+                    spacing: 8
+                    Button {
+                        Layout.fillWidth: true
+                        text: "Save session"
+                        enabled: backend.frameCount > 0
+                        onClicked: saveSessionDialog.open()
+                    }
+                    Button {
+                        Layout.fillWidth: true
+                        text: "Load session"
+                        enabled: !backend.exporting
+                        onClicked: loadSessionDialog.open()
+                    }
                 }
                 Button {
                     Layout.fillWidth: true

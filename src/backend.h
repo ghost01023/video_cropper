@@ -19,7 +19,10 @@
 class Backend : public QObject {
   Q_OBJECT
   QML_ELEMENT
-
+  Q_PROPERTY(int defaultScreenWidthPx READ defaultScreenWidthPx CONSTANT)
+  Q_PROPERTY(int defaultScreenHeightPx READ defaultScreenHeightPx CONSTANT)
+  Q_PROPERTY(double defaultScreenWidthCm READ defaultScreenWidthCm CONSTANT)
+  Q_PROPERTY(double defaultScreenHeightCm READ defaultScreenHeightCm CONSTANT)
   Q_PROPERTY(QString title READ title WRITE setTitle NOTIFY titleChanged)
   Q_PROPERTY(
       qulonglong currentFrame READ currentFrame NOTIFY currentFrameChanged)
@@ -53,7 +56,10 @@ class Backend : public QObject {
 public:
   explicit Backend(QObject *parent = nullptr);
   ~Backend() override;
-
+  int defaultScreenWidthPx() const;
+  int defaultScreenHeightPx() const;
+  double defaultScreenWidthCm() const;
+  double defaultScreenHeightCm() const;
   QString title() const;
   qulonglong currentFrame() const;
   qulonglong frameCount() const;
@@ -103,6 +109,11 @@ public:
   Q_INVOKABLE void loopMarkedSequence();
   Q_INVOKABLE void exportVideos(const QUrl &folderUrl);
   Q_INVOKABLE void setStatus(const QString &text);
+  Q_INVOKABLE bool saveSession(const QUrl &fileUrl);
+  Q_INVOKABLE bool loadSession(const QUrl &fileUrl);
+  Q_INVOKABLE void hardRemoveCropKeyframeAtCurrentFrame();
+  Q_INVOKABLE void exportVideos(const QUrl &folderUrl, double targetWidth,
+                                double targetHeight, const QString &unit);
 
 signals:
   void titleChanged();
@@ -169,6 +180,7 @@ private:
   QString m_exportManifestPath;
   QJsonObject m_exportManifest;
   QSize m_exportLandscapeSize;
+  double m_exportTargetAspect = 16.0 / 9.0;
   int m_exportProgress = 0;
   bool m_exporting = false;
 
@@ -188,6 +200,7 @@ private:
   void updateCropForFrame(qulonglong frame);
   QRectF cropForBar(const Bar &bar, qulonglong frame) const;
   bool rangeOverlaps(qulonglong start, qulonglong end) const;
+  void removeBarAt(int index);
   bool isFrameInCompletedBar(qulonglong frame) const;
   bool canEditPendingBar(qulonglong frame) const;
   bool hasKeyframeAt(qulonglong frame) const;

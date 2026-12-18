@@ -235,6 +235,76 @@ bool Backend::exporting() const { return m_exporting; }
 int Backend::exportProgress() const { return m_exportProgress; }
 QString Backend::status() const { return m_status; }
 
+int Backend::defaultScreenWidthPx() const {
+  if (QScreen *screen = QGuiApplication::primaryScreen()) {
+    const QSize s = screen->geometry().size() * screen->devicePixelRatio();
+    return std::max(2, s.width() & ~1);
+  }
+  return 1920;
+}
+
+int Backend::defaultScreenHeightPx() const {
+  if (QScreen *screen = QGuiApplication::primaryScreen()) {
+    const QSize s = screen->geometry().size() * screen->devicePixelRatio();
+    return std::max(2, s.height() & ~1);
+  }
+  return 1080;
+}
+
+double Backend::defaultScreenWidthCm() const {
+  if (QScreen *screen = QGuiApplication::primaryScreen()) {
+    const QSizeF mm = screen->physicalSize();
+    if (mm.width() > 0.0)
+      return std::round(mm.width()) / 10.0;
+  }
+  return std::round((defaultScreenWidthPx() / 96.0 * 2.54) * 10.0) / 10.0;
+}
+
+double Backend::defaultScreenHeightCm() const {
+  if (QScreen *screen = QGuiApplication::primaryScreen()) {
+    const QSizeF mm = screen->physicalSize();
+    if (mm.height() > 0.0)
+      return std::round(mm.height()) / 10.0;
+  }
+  return std::round((defaultScreenHeightPx() / 96.0 * 2.54) * 10.0) / 10.0;
+}
+
+void Backend::removeBarAt(int index) {
+  if (index < 0 || index >= m_bars.size())
+    return;
+  m_bars.removeAt(index);
+
+  QVector<int> updatedSelection;
+  for (int sel : m_selectedBars) {
+    if (sel < index)
+      updatedSelection.append(sel);
+    else if (sel > index)
+      updatedSelection.append(sel - 1);
+  }
+  m_selectedBars = updatedSelection;
+
+  if (m_selectionAnchor == index)
+    m_selectionAnchor = m_selectedBars.isEmpty() ? -1 : m_selectedBars.first();
+  else if (m_selectionAnchor > index)
+    --m_selectionAnchor;
+
+  if (m_selectionCursor == index)
+    m_selectionCursor = m_selectedBars.isEmpty() ? -1 : m_selectedBars.last();
+  else if (m_selectionCursor > index)
+    --m_selectionCursor;
+
+  if (m_playbackBar == index) {
+    m_playbackBar = -1;
+    if (m_playbackLoop == PlaybackLoop::CurrentBar ||
+        !std::any_of(m_bars.cbegin(), m_bars.cend(),
+                     [](const Bar &b) { return b.marked; })) {
+      setMarkedPlayback(false);
+    }
+  } else if (m_playbackBar > index) {
+    --m_playbackBar;
+  }
+}
+
 bool Backend::sameCrop(const QRectF &first, const QRectF &second) {
   constexpr double epsilon = 1e-8;
   return std::abs(first.x() - second.x()) < epsilon &&
@@ -419,6 +489,190 @@ void Backend::openVideo(const QUrl &url) {
   emit currentHasKeyframeChanged();
   emit currentCropChanged();
   setStatus(QString("Opened %1").arg(QFileInfo(path).fileName()));
+}
+
+bool Backend::saveSession(const QUrl &fileUrl) {
+  if (m_sourcePath.isEmpty() || m_frameCount == 0) {
+    setStatus("Open a video before saving a session.");
+    return false;
+  }
+  const QString path = fileUrl.toLocalFile();
+  if (path.isEmpty()) {
+    setStatus("Choose a destination file to save the session.");
+    return false;
+  }
+
+  QJsonArray cropData;
+  for (const Bar &bar : m_bars) {
+    QJsonArray keys;
+    for (auto it = bar.keyframes.cbegin(); it != bar.keyframes.cend(); ++it) {
+      const QRectF &crop = it.value();
+      keys.append(QJsonArray{static_cast<double>(it.key()), crop.x(), crop.y(),
+                             crop.width(), crop.height()});
+    }
+    cropData.append(QJsonObject{{"start", static_cast<double>(bar.start)},
+                                {"end", static_cast<double>(bar.end)},
+                                {"marked", bar.marked},
+                                {"keyframes", keys}});
+  }
+
+  const QFileInfo sourceInfo(m_sourcePath);
+  const QString canonical = sourceInfo.canonicalFilePath();
+  QJsonObject root{{"version", 1},
+                   {"source", canonical.isEmpty() ? m_sourcePath : canonical},
+                   {"frameCount", static_cast<double>(m_frameCount)},
+                   {"frameRate", m_player.frameRate()},
+                   {"sourceWidth", m_player.videoWidth()},
+                   {"sourceHeight", m_player.videoHeight()},
+                   {"currentFrame", static_cast<double>(m_currentFrame)},
+                   {"cropData", cropData}};
+
+  if (m_hasPendingBar) {
+    QJsonArray pendingKeys;
+    for (auto it = m_pendingBar.keyframes.cbegin();
+         it != m_pendingBar.keyframes.cend(); ++it) {
+      const QRectF &crop = it.value();
+      pendingKeys.append(QJsonArray{static_cast<double>(it.key()), crop.x(),
+                                    crop.y(), crop.width(), crop.height()});
+    }
+    root.insert("pendingBar",
+                QJsonObject{{"start", static_cast<double>(m_pendingBar.start)},
+                            {"keyframes", pendingKeys}});
+  }
+
+  QSaveFile file(path);
+  if (!file.open(QIODevice::WriteOnly)) {
+    setStatus(QString("Could not save session: %1").arg(file.errorString()));
+    return false;
+  }
+  if (file.write(QJsonDocument(root).toJson(QJsonDocument::Indented)) < 0 ||
+      !file.commit()) {
+    setStatus(QString("Could not write session: %1").arg(file.errorString()));
+    return false;
+  }
+
+  setStatus(QString("Saved session to %1").arg(QFileInfo(path).fileName()));
+  return true;
+}
+
+bool Backend::loadSession(const QUrl &fileUrl) {
+  if (m_exporting) {
+    setStatus(
+        "Wait for the current export to finish before loading a session.");
+    return false;
+  }
+  const QString path = fileUrl.toLocalFile();
+  QFile file(path);
+  if (path.isEmpty() || !file.open(QIODevice::ReadOnly)) {
+    setStatus("Could not open the selected session manifest.");
+    return false;
+  }
+
+  const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+  if (!doc.isObject() || !doc.object().contains("cropData")) {
+    setStatus("Selected file is not a valid session or export manifest.");
+    return false;
+  }
+
+  const QJsonObject root = doc.object();
+  const QString sourcePath = root.value("source").toString();
+  if (!sourcePath.isEmpty() && QFileInfo::exists(sourcePath)) {
+    const QString wanted = QFileInfo(sourcePath).canonicalFilePath();
+    const QString current = m_sourcePath.isEmpty()
+                                ? QString()
+                                : QFileInfo(m_sourcePath).canonicalFilePath();
+    if (wanted != current) {
+      openVideo(QUrl::fromLocalFile(sourcePath));
+      if (m_sourcePath.isEmpty() || m_frameCount == 0)
+        return false;
+    }
+  } else if (m_sourcePath.isEmpty() || m_frameCount == 0) {
+    setStatus(QString("Session source video not found: %1").arg(sourcePath));
+    return false;
+  }
+
+  const qulonglong maxFrame = m_frameCount > 0 ? m_frameCount - 1 : 0;
+  QVector<Bar> loadedBars;
+  const QJsonArray cropData = root.value("cropData").toArray();
+  for (const QJsonValue &barVal : cropData) {
+    if (!barVal.isObject())
+      continue;
+    const QJsonObject barObj = barVal.toObject();
+    Bar bar;
+    bar.start = std::min(maxFrame, static_cast<qulonglong>(std::max(
+                                       0.0, barObj.value("start").toDouble())));
+    bar.end = std::min(maxFrame, static_cast<qulonglong>(std::max(
+                                     0.0, barObj.value("end").toDouble())));
+    bar.marked = barObj.value("marked").toBool(false);
+    for (const QJsonValue &keyVal : barObj.value("keyframes").toArray()) {
+      const QJsonArray arr = keyVal.toArray();
+      if (arr.size() < 5)
+        continue;
+      const qulonglong frame = std::min(
+          maxFrame,
+          static_cast<qulonglong>(std::max(0.0, arr.at(0).toDouble())));
+      const QRectF crop =
+          normalizedCrop(QRectF(arr.at(1).toDouble(), arr.at(2).toDouble(),
+                                arr.at(3).toDouble(), arr.at(4).toDouble()));
+      bar.keyframes.insert(frame, crop);
+    }
+    if (!bar.keyframes.isEmpty()) {
+      if (bar.end < bar.start)
+        std::swap(bar.start, bar.end);
+      loadedBars.append(bar);
+    }
+  }
+  std::sort(loadedBars.begin(), loadedBars.end(),
+            [](const Bar &a, const Bar &b) { return a.start < b.start; });
+
+  m_bars = loadedBars;
+  m_pendingBar = Bar{};
+  m_hasPendingBar = false;
+  if (root.value("pendingBar").isObject()) {
+    const QJsonObject pObj = root.value("pendingBar").toObject();
+    Bar pending;
+    pending.start = std::min(
+        maxFrame,
+        static_cast<qulonglong>(std::max(0.0, pObj.value("start").toDouble())));
+    for (const QJsonValue &keyVal : pObj.value("keyframes").toArray()) {
+      const QJsonArray arr = keyVal.toArray();
+      if (arr.size() < 5)
+        continue;
+      const qulonglong frame = std::min(
+          maxFrame,
+          static_cast<qulonglong>(std::max(0.0, arr.at(0).toDouble())));
+      pending.keyframes.insert(
+          frame,
+          normalizedCrop(QRectF(arr.at(1).toDouble(), arr.at(2).toDouble(),
+                                arr.at(3).toDouble(), arr.at(4).toDouble())));
+    }
+    if (!pending.keyframes.isEmpty()) {
+      m_pendingBar = pending;
+      m_hasPendingBar = true;
+    }
+  }
+
+  m_selectedBars.clear();
+  m_selectionAnchor = -1;
+  m_selectionCursor = -1;
+  m_playbackBar = -1;
+  setMarkedPlayback(false);
+
+  emit pendingBarChanged();
+  emit timelineChanged();
+  emit selectionChanged();
+  if (root.contains("currentFrame")) {
+    const qulonglong targetFrame =
+        std::min(maxFrame, static_cast<qulonglong>(std::max(
+                               0.0, root.value("currentFrame").toDouble())));
+    seekToFrame(targetFrame);
+  } else {
+    updateCropForFrame(m_currentFrame);
+    emit currentHasKeyframeChanged();
+  }
+
+  setStatus(QString("Loaded session from %1").arg(QFileInfo(path).fileName()));
+  return true;
 }
 
 bool Backend::togglePause() {
@@ -903,24 +1157,106 @@ void Backend::removeCropKeyframeAtCurrentFrame() {
     setStatus("The current frame is not inside a bar.");
     return;
   }
-  QMap<qulonglong, QRectF> *keyframes =
-      index == -2 ? &m_pendingBar.keyframes : &m_bars[index].keyframes;
-  if (!keyframes->contains(m_currentFrame)) {
+
+  if (index == -2) {
+    if (!m_pendingBar.keyframes.contains(m_currentFrame)) {
+      setStatus(QString("Frame %1 is not a marked crop keyframe.")
+                    .arg(m_currentFrame));
+      return;
+    }
+    m_pendingBar.keyframes.remove(m_currentFrame);
+    if (m_pendingBar.keyframes.isEmpty()) {
+      m_hasPendingBar = false;
+      m_pendingBar = Bar{};
+      emit pendingBarChanged();
+    } else if (m_currentFrame == m_pendingBar.start) {
+      m_pendingBar.start = m_pendingBar.keyframes.firstKey();
+    }
+    emit timelineChanged();
+    emit currentHasKeyframeChanged();
+    updateCropForFrame(m_currentFrame);
+    setStatus(
+        QString("Removed crop keyframe at frame %1.").arg(m_currentFrame));
+    return;
+  }
+
+  Bar &bar = m_bars[index];
+  if (!bar.keyframes.contains(m_currentFrame)) {
     setStatus(
         QString("Frame %1 is not a marked crop keyframe.").arg(m_currentFrame));
     return;
   }
-  if (keyframes->size() <= 1) {
-    setStatus("A bar must keep at least one crop keyframe.");
+
+  if (m_currentFrame != bar.keyframes.lastKey()) {
+    setStatus("Keyframe is inside a bar. Use Ctrl+Shift+- to hard delete.");
     return;
   }
-  keyframes->remove(m_currentFrame);
+
+  bar.keyframes.remove(m_currentFrame);
+  if (bar.keyframes.isEmpty()) {
+    removeBarAt(index);
+    emit selectionChanged();
+  } else if (m_currentFrame == bar.end) {
+    bar.end = bar.keyframes.lastKey();
+  }
   emit timelineChanged();
   emit currentHasKeyframeChanged();
   updateCropForFrame(m_currentFrame);
   setStatus(QString("Removed crop keyframe at frame %1.").arg(m_currentFrame));
 }
+void Backend::hardRemoveCropKeyframeAtCurrentFrame() {
+  const int index = barIndexContaining(m_currentFrame);
+  if (index == -1) {
+    setStatus("The current frame is not inside a bar.");
+    return;
+  }
 
+  if (index == -2) {
+    if (!m_pendingBar.keyframes.contains(m_currentFrame)) {
+      setStatus(QString("Frame %1 is not a marked crop keyframe.")
+                    .arg(m_currentFrame));
+      return;
+    }
+    m_pendingBar.keyframes.remove(m_currentFrame);
+    if (m_pendingBar.keyframes.isEmpty()) {
+      m_hasPendingBar = false;
+      m_pendingBar = Bar{};
+      emit pendingBarChanged();
+    } else if (m_currentFrame == m_pendingBar.start) {
+      m_pendingBar.start = m_pendingBar.keyframes.firstKey();
+    }
+    emit timelineChanged();
+    emit currentHasKeyframeChanged();
+    updateCropForFrame(m_currentFrame);
+    setStatus(
+        QString("Hard-deleted crop keyframe at frame %1.").arg(m_currentFrame));
+    return;
+  }
+
+  Bar &bar = m_bars[index];
+  if (!bar.keyframes.contains(m_currentFrame)) {
+    setStatus(
+        QString("Frame %1 is not a marked crop keyframe.").arg(m_currentFrame));
+    return;
+  }
+
+  bar.keyframes.remove(m_currentFrame);
+  if (bar.keyframes.isEmpty()) {
+    removeBarAt(index);
+    emit selectionChanged();
+  } else {
+    if (m_currentFrame == bar.start)
+      bar.start = bar.keyframes.firstKey();
+    if (m_currentFrame == bar.end)
+      bar.end = bar.keyframes.lastKey();
+  }
+
+  emit timelineChanged();
+  emit currentHasKeyframeChanged();
+  updateCropForFrame(m_currentFrame);
+  setStatus(
+      QString("Hard-deleted crop keyframe at frame %1.").arg(m_currentFrame));
+}
 void Backend::requestFramePreview(qulonglong frame) {
   if (m_sourcePath.isEmpty() || m_frameCount == 0 ||
       m_player.frameRate() <= 0.0 || m_previewDirectory.isEmpty()) {
@@ -1222,10 +1558,7 @@ QString Backend::cropExpression(const Bar &bar, int component,
 }
 QSize Backend::exportCanvasSize(int exportIndex) const {
   const double landscapeAspect =
-      m_exportLandscapeSize.height() > 0
-          ? static_cast<double>(m_exportLandscapeSize.width()) /
-                static_cast<double>(m_exportLandscapeSize.height())
-          : 16.0 / 9.0;
+      m_exportTargetAspect > 0.0 ? m_exportTargetAspect : (16.0 / 9.0);
   const int height = std::max(2, m_player.videoHeight() & ~1);
   const double targetAspect =
       exportIndex == 0 ? landscapeAspect : (1.0 / landscapeAspect);
@@ -1233,6 +1566,7 @@ QSize Backend::exportCanvasSize(int exportIndex) const {
       std::max(2, static_cast<int>(std::llround(height * targetAspect)) & ~1);
   return QSize(width, height);
 }
+
 bool Backend::writeExportSendCmdFile(const QString &cmdPath, int sourceWidth,
                                      int sourceHeight, double fps,
                                      qulonglong frameOffset,
@@ -1341,6 +1675,12 @@ QString Backend::buildExportFilter(int width, int height, double fps,
 }
 
 void Backend::exportVideos(const QUrl &folderUrl) {
+  exportVideos(folderUrl, defaultScreenWidthPx(), defaultScreenHeightPx(),
+               QStringLiteral("px"));
+}
+
+void Backend::exportVideos(const QUrl &folderUrl, double targetWidth,
+                           double targetHeight, const QString &unit) {
   if (m_exporting) {
     setStatus("An export is already running.");
     return;
@@ -1361,28 +1701,24 @@ void Backend::exportVideos(const QUrl &folderUrl) {
     setStatus("Could not determine the source video dimensions.");
     return;
   }
+  if (targetWidth <= 0.0 || targetHeight <= 0.0) {
+    setStatus("Enter positive target screen width and height.");
+    return;
+  }
 
-  QScreen *screen = QGuiApplication::primaryScreen();
-  if (!screen) {
-    setStatus("Could not determine the display dimensions.");
-    return;
-  }
-  QSize display = screen->geometry().size() * screen->devicePixelRatio();
-  int landscapeWidth = std::max(display.width(), display.height());
-  int landscapeHeight = std::min(display.width(), display.height());
-  landscapeWidth &= ~1;
-  landscapeHeight &= ~1;
-  if (landscapeWidth < 2 || landscapeHeight < 2) {
-    setStatus("The display dimensions are too small to export.");
-    return;
-  }
+  Q_UNUSED(unit)
+  const double majorDim = std::max(targetWidth, targetHeight);
+  const double minorDim = std::min(targetWidth, targetHeight);
+  m_exportTargetAspect = majorDim / minorDim;
+  m_exportLandscapeSize =
+      QSize(std::max(2, static_cast<int>(std::llround(majorDim)) & ~1),
+            std::max(2, static_cast<int>(std::llround(minorDim)) & ~1));
 
   const QFileInfo source(m_sourcePath);
   const QString base = source.completeBaseName();
   m_exportPaths = {outputDirectory.filePath(base + "_width_more.mp4"),
                    outputDirectory.filePath(base + "_height_more.mp4")};
 
-  m_exportLandscapeSize = QSize(landscapeWidth, landscapeHeight);
   m_exportChunkFrames =
       std::max(1, static_cast<int>(std::llround(m_player.frameRate() * 10.0)));
   m_exportChunkCount = static_cast<int>(
